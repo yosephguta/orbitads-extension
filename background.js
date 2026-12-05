@@ -198,6 +198,165 @@ async function handleExpiredToken(expiredToken) {
   console.warn("DealersOrbit: Session expired — user will be prompted to sign in");
 }
 
+// ── Share-event notifications (step 3) ────────────────────────
+// Poll GET /shares/events once a minute via chrome.alarms (which survives SW
+// eviction) and show a Chrome notification per customer view. The `notifications`
+// permission is OPTIONAL (requested at the first "Send video" click); when it's
+// not granted we poll but HOLD the cursor until it is, so nothing is lost. Uses
+// chrome.alarms.onAlarm / storage.onChanged — separate APIs, so bug #1 (one
+// onMessage listener) is unaffected.
+const SHARE_ALARM = "share-events";
+
+function startShareAlarm() { chrome.alarms.create(SHARE_ALARM, { periodInMinutes: 1 }); }
+function stopShareAlarm() { chrome.alarms.clear(SHARE_ALARM); }
+
+// Start the alarm AND poll once immediately. The immediate poll establishes the
+// baseline cursor right away (within ~1s of login/startup) so that events created
+// seconds later (e.g. the rep's own first test view) are NOT swallowed as "history"
+// by a first poll that would otherwise only run up to a minute later.
+function initShareEvents() {
+  startShareAlarm();
+  pollShareEvents();
+}
+
+// Start/stop on login/logout; reset the cursor on login so the immediate first poll
+// sets a fresh baseline (no history replay from a previous session/user).
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area !== "local" || !changes.token) return;
+  const hadToken = !!changes.token.oldValue;
+  const hasToken = !!changes.token.newValue;
+  if (hasToken && !hadToken) {
+    await chrome.storage.local.remove("share_events_cursor");
+    initShareEvents();
+  } else if (!hasToken && hadToken) {
+    stopShareAlarm();
+  }
+});
+
+// Re-arm + baseline on browser start / extension reload if already logged in.
+chrome.runtime.onStartup?.addListener(async () => {
+  const { token } = await chrome.storage.local.get("token");
+  if (token) initShareEvents();
+});
+chrome.runtime.onInstalled?.addListener(async () => {
+  const { token } = await chrome.storage.local.get("token");
+  if (token) initShareEvents();
+});
+
+// Also on every service-worker wake (eviction, unpacked reload) if logged in —
+// startShareAlarm is idempotent and the poll just catches up / confirms the baseline.
+(async () => {
+  const { token } = await chrome.storage.local.get("token");
+  if (token) initShareEvents();
+})();
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === SHARE_ALARM) pollShareEvents();
+});
+
+async function pollShareEvents() {
+  const { token, share_events_cursor } =
+    await chrome.storage.local.get(["token", "share_events_cursor"]);
+  if (!token) { stopShareAlarm(); return; }
+
+  const firstCall = (share_events_cursor === undefined || share_events_cursor === null);
+  try {
+    const resp = await apiFetch(`/shares/events${firstCall ? "" : `?after_id=${share_events_cursor}`}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+
+    // First call after login: set the baseline cursor, show no history.
+    if (firstCall) {
+      await chrome.storage.local.set({ share_events_cursor: data.cursor ?? 0 });
+      return;
+    }
+
+    const events = Array.isArray(data.events) ? data.events : [];
+    if (events.length === 0) {
+      if (data.cursor != null) await chrome.storage.local.set({ share_events_cursor: data.cursor });
+      return;
+    }
+
+    // Optional notifications: if not granted, hold the cursor so these resurface
+    // once the user enables alerts (bounded by the backend limit + the 3+summary cap).
+    const hasNotif = await chrome.permissions.contains({ permissions: ["notifications"] });
+    if (!hasNotif) return;
+
+    showShareNotifications(events);
+    if (data.cursor != null) await chrome.storage.local.set({ share_events_cursor: data.cursor });
+  } catch (e) {
+    console.warn("DealersOrbit: share-events poll failed:", e);
+  }
+}
+
+function shareNotifTitle(ev) {
+  const who = ev.customer_name || "Someone";
+  return ev.event_type === "watched"
+    ? `${who} watched your video`
+    : `${who} opened your video`;
+}
+
+// events are in ascending id order. If >5 arrived in one poll, show the newest 3
+// individually + one summary ("+N more views") so we don't spam after a long sleep.
+function showShareNotifications(events) {
+  const ICON = chrome.runtime.getURL("icons/icon128.png");
+  let toShow = events, extra = 0;
+  if (events.length > 5) { toShow = events.slice(-3); extra = events.length - 3; }
+  for (const ev of toShow) {
+    try {
+      chrome.notifications.create(`share-${ev.id}`, {
+        type: "basic", iconUrl: ICON,
+        title: shareNotifTitle(ev),
+        message: ev.vehicle_title || "your vehicle",
+        priority: 1,
+      });
+    } catch (e) { /* ignore */ }
+  }
+  if (extra > 0) {
+    try {
+      chrome.notifications.create(`share-summary-${Date.now()}`, {
+        type: "basic", iconUrl: ICON,
+        title: `+${extra} more views`,
+        message: "Open DealersOrbit to see all your video views.",
+        priority: 1,
+      });
+    } catch (e) { /* ignore */ }
+  }
+}
+
+// Clicking a notification opens the side panel if Chrome allows it without a
+// gesture, else just focuses the window. Never open the share page (counts as a view).
+async function onShareNotificationClicked(notifId) {
+  try {
+    const win = await chrome.windows.getLastFocused();
+    if (chrome.sidePanel?.open && win?.id != null) {
+      try { await chrome.sidePanel.open({ windowId: win.id }); }
+      catch (_) { chrome.windows.update(win.id, { focused: true }); }
+    } else if (win?.id != null) {
+      chrome.windows.update(win.id, { focused: true });
+    }
+  } catch (e) { /* ignore */ }
+  chrome.notifications?.clear(notifId);
+}
+
+// IMPORTANT: `notifications` is an OPTIONAL permission, so the `chrome.notifications`
+// namespace is UNDEFINED until the user grants it. Referencing it at the top level
+// unconditionally crashes the service worker ("Cannot read properties of undefined
+// (reading 'onClicked')" → registration failed, status 15). So register the click
+// listener only when the namespace exists, and re-register when the permission is
+// granted (addListener dedupes identical function refs, so repeat calls are safe).
+function registerShareNotifClick() {
+  if (chrome.notifications && chrome.notifications.onClicked) {
+    chrome.notifications.onClicked.addListener(onShareNotificationClicked);
+  }
+}
+registerShareNotifClick();
+chrome.permissions.onAdded?.addListener((perms) => {
+  if (perms && perms.permissions && perms.permissions.includes("notifications")) {
+    registerShareNotifClick();
+  }
+});
+
 function getConfigForDomain(domain) {
   console.log("DealersOrbit: Looking up domain:", domain);
 
@@ -2917,6 +3076,7 @@ async function resumePolling(job, queue) {
 
         if (pollData.status === 'completed') {
           job.result_url = pollData.final_video_url;
+          job.video_expired = pollData.video_expired || false;
           job.video_orientation = pollData.video_orientation || 'vertical';
           job.status     = 'completed';
           job.progress   = 100;
@@ -3060,6 +3220,7 @@ async function realProcessing(job, queue) {
 
     if (pollData.status === "completed") {
       job.result_url = pollData.final_video_url;
+      job.video_expired = pollData.video_expired || false;
       job.video_orientation = pollData.video_orientation || "vertical";
       job.status = "completed";
       job.progress = 100;

@@ -968,6 +968,72 @@
     </div>
   </div>
 
+  <!-- Send Video (customer share link) Modal -->
+  <div class='modal-overlay' id='sendVideoModal' style='display:none'>
+    <div class='modal' style='max-height:90vh;display:flex;flex-direction:column'>
+
+      <!-- Header -->
+      <div class='modal-header'>
+        <div class='modal-title'>📤 Send video</div>
+        <button class='modal-close' id='closeSendVideoModal'>✕</button>
+      </div>
+
+      <!-- Scrollable content -->
+      <div style='overflow-y:auto;flex:1;padding-bottom:8px'>
+
+        <div id='sendVideoTitle' style='font-size:13px;font-weight:700;color:#111827;margin:0 0 4px'></div>
+        <p style='font-size:12px;color:#6b7280;margin:0 0 12px;line-height:1.4'>
+          Create a private link for a customer, then text it to them yourself. You'll get a
+          notification when they open or watch it. Links expire in 14 days.
+        </p>
+
+        <!-- Create link -->
+        <label style='font-size:12px;font-weight:700;color:#374151;display:block;margin:0 0 6px'>
+          Customer name
+        </label>
+        <input id='sendVideoName' type='text' maxlength='100' placeholder='e.g. John Doe' style='
+          width:100%;padding:10px;border:1px solid #d1d5db;border-radius:8px;
+          font-size:13px;font-family:inherit;outline:none;box-sizing:border-box;' />
+
+        <div id='sendVideoError' style='display:none;font-size:12px;color:#b91c1c;
+             background:#fef2f2;border:1px solid #fecaca;border-radius:8px;
+             padding:8px 10px;margin-top:8px;line-height:1.4'></div>
+
+        <button class='btn-primary' id='sendVideoCreateBtn' style='width:100%;margin-top:10px'>
+          Create link
+        </button>
+
+        <!-- Created link (hidden until created) -->
+        <div id='sendVideoLinkRow' style='display:none;margin-top:12px;background:#f9fafb;
+             border:1px solid #e5e7eb;border-radius:8px;padding:10px'>
+          <div id='sendVideoLinkText' style='font-size:12px;color:#2563eb;word-break:break-all;
+               margin-bottom:8px'></div>
+          <div style='display:flex;gap:8px'>
+            <button class='btn-small' id='sendVideoCopyBtn' style='flex:1;background:#2563eb'>📋 Copy</button>
+            <button class='btn-small' id='sendVideoPreviewBtn' style='flex:1;background:#6b7280'>👁 Preview</button>
+          </div>
+        </div>
+
+        <!-- Sent-to list -->
+        <div style='margin-top:18px;border-top:1px solid #f3f4f6;padding-top:12px'>
+          <p style='font-size:12px;font-weight:700;color:#374151;margin:0 0 8px'>Sent to</p>
+          <div id='sendVideoList'>
+            <div class='empty-hint' style='text-align:center;padding:8px;color:#9ca3af;font-size:12px'>
+              No links yet
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Footer -->
+      <div style='display:flex;gap:8px;padding-top:12px;border-top:1px solid #f3f4f6;margin-top:8px'>
+        <button class='btn-secondary' id='closeSendVideoModal2' style='flex:1'>Close</button>
+      </div>
+
+    </div>
+  </div>
+
   <!-- Marketplace Post Modal -->
   <div class='modal-overlay' id='marketplaceModal' style='display:none'>
     <div class='modal' style='max-height:90vh;display:flex;flex-direction:column'>

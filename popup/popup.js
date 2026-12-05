@@ -706,6 +706,31 @@ document.getElementById("jobList")?.addEventListener("click", async (e) => {
     return;
   }
 
+  // View Ad button — fetch a FRESH signed URL at click time (stored one may be >7d stale)
+  const viewAdBtn = e.target.closest(".view-ad-btn");
+  if (viewAdBtn) {
+    e.stopPropagation();
+    const jobId = viewAdBtn.dataset.jobId;
+    const { queue = [] } = await chrome.storage.local.get("queue");
+    const job = queue.find(j => j.id === jobId);
+    if (!job) return;
+    openViewAd(job);
+    return;
+  }
+
+  // Send video button — request the optional `notifications` permission on this gesture
+  const sendVideoBtn = e.target.closest(".send-video-btn");
+  if (sendVideoBtn && !sendVideoBtn.disabled) {
+    e.stopPropagation();
+    try { chrome.permissions.request({ permissions: ['notifications'] }); } catch (_) {}
+    const jobId = sendVideoBtn.dataset.jobId;
+    const { queue = [] } = await chrome.storage.local.get("queue");
+    const job = queue.find(j => j.id === jobId);
+    if (!job) return;
+    openSendVideoModal(job);
+    return;
+  }
+
   // Remove failed button
   const removeBtn = e.target.closest(".remove-failed-btn");
   if (removeBtn) {
@@ -889,6 +914,7 @@ signOutBtn?.addEventListener("click", async () => {
     'onboarding_prices', 'onboarding_waiting_detail',
     'current_generating_vin', 'userLanguage', 'dealersorbit_migrated',
     'has_imported_vehicle', 'last_main_tab', 'dealership_tab_seen',
+    'share_events_cursor',
   ]);
   userInfo.style.display = "none";
   showScreen(loginScreen);
@@ -2796,6 +2822,9 @@ function openFbPostModal(job, mode = 'post') {
   const modal = document.getElementById('fbPostModal');
   if (!modal) return;
 
+  // Fresh signed video URL before the submit stores it (stale after 7 days).
+  refreshJobVideoUrl(job).catch(() => {});
+
   const v = job.vehicle || {};
 
   // Build photo list ordered: exterior → interior → additional → unclassified
@@ -3128,6 +3157,244 @@ document.querySelectorAll('#fbPostModal .fb-caption-theme-btn').forEach(btn => {
   });
 });
 
+// ── Send Video (customer share links) ─────────────────────────
+// sharesApi mirrors dealership.js's dlrApi: prepend API_BASE, inject the token,
+// reuse popup apiFetch (401 handling + version header). API_BASE only (bug #23).
+async function sharesApi(path, options = {}) {
+  const { token } = await chrome.storage.local.get("token");
+  const headers = { ...(options.headers || {}) };
+  if (token && !headers["Authorization"]) headers["Authorization"] = `Bearer ${token}`;
+  return apiFetch(`${API_BASE}${path}`, { ...options, headers });
+}
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function timeAgo(date) {
+  if (!date || isNaN(date.getTime())) return "";
+  const s = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (s < 60) return "just now";
+  const m = Math.floor(s / 60); if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60); if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24); return `${d}d ago`;
+}
+
+// Fetch a FRESH signed video URL for a completed job. The stored result_url is
+// signed at upload and goes stale after 7 days (old View-Ad "Request has expired"
+// bug); the backend re-signs on read and returns video_expired once the 90-day
+// lifecycle deleted the file. Mutates job.result_url/video_expired and persists
+// the merged fields to the queue (bug #82 pattern). Returns {ok, expired, url}.
+async function refreshJobVideoUrl(job) {
+  if (!job || !job.api_job_id) {
+    return { ok: true, expired: !!(job && job.video_expired), url: (job && job.result_url) || null };
+  }
+  try {
+    const { token } = await chrome.storage.local.get("token");
+    const resp = await apiFetch(`${API_BASE}/jobs/${job.api_job_id}`, {
+      headers: { "Authorization": `Bearer ${token}` },
+    });
+    if (!resp.ok) return { ok: false, expired: false, url: job.result_url || null };
+    const data = await resp.json();
+    const expired = !!data.video_expired;
+    job.video_expired = expired;
+    job.result_url = expired ? null : (data.final_video_url || null);
+    const { queue = [] } = await chrome.storage.local.get("queue");
+    const idx = queue.findIndex(j => j.id === job.id);
+    if (idx >= 0) {
+      queue[idx] = { ...queue[idx], result_url: job.result_url, video_expired: expired };
+      await chrome.storage.local.set({ queue });
+    }
+    return { ok: true, expired, url: job.result_url };
+  } catch (e) {
+    if (e.message === "session_expired") throw e;
+    return { ok: false, expired: false, url: job.result_url || null };
+  }
+}
+
+// View Ad — fetch a fresh URL at click time, then open it (bug fix: never open the
+// stored result_url, which may be >7 days stale).
+async function openViewAd(job) {
+  try {
+    const r = await refreshJobVideoUrl(job);
+    if (r.expired) { alert("Video expired (kept 90 days)."); return; }
+    const url = r.url || (job && job.result_url);
+    if (!url) { alert("Video isn't ready yet — try again in a moment."); return; }
+    chrome.tabs.create({ url });
+  } catch (e) { /* session_expired already handled by apiFetch */ }
+}
+
+// Open a video by backend job id with a fresh URL (used by the Recent Ads strip,
+// where we only have an id + a possibly-stale stored URL as fallback).
+async function openViewAdById(apiJobId, fallbackUrl) {
+  if (!apiJobId) { if (fallbackUrl) chrome.tabs.create({ url: fallbackUrl }); return; }
+  try {
+    const { token } = await chrome.storage.local.get("token");
+    const resp = await apiFetch(`${API_BASE}/jobs/${apiJobId}`, {
+      headers: { "Authorization": `Bearer ${token}` },
+    });
+    if (!resp.ok) { if (fallbackUrl) chrome.tabs.create({ url: fallbackUrl }); return; }
+    const data = await resp.json();
+    if (data.video_expired) { alert("Video expired (kept 90 days)."); return; }
+    const url = data.final_video_url || fallbackUrl;
+    if (url) chrome.tabs.create({ url });
+  } catch (e) {
+    if (e.message !== "session_expired" && fallbackUrl) chrome.tabs.create({ url: fallbackUrl });
+  }
+}
+
+// ── Send-video modal ──
+let sendVideoJob = null;
+
+async function openSendVideoModal(job) {
+  sendVideoJob = job;
+  const modal = document.getElementById("sendVideoModal");
+  if (!modal) return;
+
+  document.getElementById("sendVideoTitle").textContent = vehicleTitle(job.vehicle) || "Your video";
+  const nameInput = document.getElementById("sendVideoName");
+  if (nameInput) nameInput.value = "";
+  const err = document.getElementById("sendVideoError");
+  if (err) { err.style.display = "none"; err.textContent = ""; }
+  const linkRow = document.getElementById("sendVideoLinkRow");
+  if (linkRow) linkRow.style.display = "none";
+
+  modal.style.display = "flex";
+  loadSendVideoList(job);
+}
+
+function sendVideoEmpty() {
+  return `<div class='empty-hint' style='text-align:center;padding:8px;color:#9ca3af;font-size:12px'>No links yet</div>`;
+}
+
+async function loadSendVideoList(job) {
+  const listEl = document.getElementById("sendVideoList");
+  if (!listEl || !job || !job.api_job_id) { if (listEl) listEl.innerHTML = sendVideoEmpty(); return; }
+  listEl.innerHTML = `<div class='empty-hint' style='text-align:center;padding:8px;color:#9ca3af;font-size:12px'>Loading…</div>`;
+  try {
+    const resp = await sharesApi(`/shares?job_id=${job.api_job_id}`);
+    if (!resp.ok) { listEl.innerHTML = sendVideoEmpty(); return; }
+    const shares = await resp.json();
+    listEl.innerHTML = shares.length ? shares.map(renderShareRow).join("") : sendVideoEmpty();
+  } catch (e) {
+    if (e.message !== "session_expired") listEl.innerHTML = sendVideoEmpty();
+  }
+}
+
+function renderShareRow(s) {
+  const statusText = s.expired ? "Expired"
+    : s.status === "watched" ? `Watched${s.watch_count > 1 ? " ×" + s.watch_count : ""}`
+      : s.status === "opened" ? "Opened" : "Not opened";
+  const statusColor = s.expired ? "#9ca3af"
+    : s.status === "watched" ? "#059669"
+      : s.status === "opened" ? "#2563eb" : "#6b7280";
+  const last = s.last_event_at ? timeAgo(parseUtcDate(s.last_event_at)) : "";
+  const exp = s.expires_at ? parseUtcDate(s.expires_at) : null;
+  const expLabel = s.expired ? "expired" : (exp ? ("expires " + exp.toLocaleDateString()) : "");
+  const metaBits = [last ? ("Last activity " + last) : "", expLabel].filter(Boolean).join(" · ");
+  return `
+    <div class='share-row' style='border:1px solid #e5e7eb;border-radius:8px;padding:8px 10px;margin-bottom:6px'>
+      <div style='display:flex;justify-content:space-between;align-items:center;gap:8px'>
+        <div style='font-size:13px;font-weight:600;color:#111827'>${escapeHtml(s.customer_name)}</div>
+        <div style='font-size:11px;font-weight:700;color:${statusColor}'>${statusText}</div>
+      </div>
+      <div style='font-size:11px;color:#9ca3af;margin-top:2px'>${metaBits}</div>
+      <div style='display:flex;gap:6px;margin-top:6px'>
+        <button class='btn-small share-copy-btn' data-url='${escapeHtml(s.url)}' style='flex:1;background:#2563eb'>📋 Copy</button>
+        ${s.expired ? "" : `<button class='btn-small share-revoke-btn' data-id='${s.id}' style='flex:1;background:#9ca3af'>Revoke</button>`}
+      </div>
+    </div>`;
+}
+
+async function copyShareLink(url, btn) {
+  try {
+    await navigator.clipboard.writeText(url);
+    if (btn) { const t = btn.textContent; btn.textContent = "✓ Copied"; setTimeout(() => { btn.textContent = t; }, 1500); }
+  } catch (e) { alert("Couldn't copy — long-press to copy:\n" + url); }
+}
+
+// Wire the Send-video modal's one-time handlers. Called once during init.
+function wireSendVideoModal() {
+  const close = () => { document.getElementById("sendVideoModal").style.display = "none"; };
+  document.getElementById("closeSendVideoModal")?.addEventListener("click", close);
+  document.getElementById("closeSendVideoModal2")?.addEventListener("click", close);
+
+  // Create link
+  document.getElementById("sendVideoCreateBtn")?.addEventListener("click", async () => {
+    const job = sendVideoJob;
+    if (!job || !job.api_job_id) return;
+    const err = document.getElementById("sendVideoError");
+    const name = (document.getElementById("sendVideoName").value || "").trim();
+    err.style.display = "none"; err.textContent = "";
+    if (name.length < 1 || name.length > 100) {
+      err.textContent = "Enter the customer's name (1–100 characters)."; err.style.display = "block"; return;
+    }
+    const btn = document.getElementById("sendVideoCreateBtn");
+    const orig = btn.textContent; btn.textContent = "Creating…"; btn.disabled = true;
+    try {
+      const resp = await sharesApi(`/shares`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: job.api_job_id, customer_name: name }),
+      });
+      if (resp.status === 403) {
+        // Blocked (trial expired / no active sub) → existing upgrade/blocked flow.
+        document.getElementById("sendVideoModal").style.display = "none";
+        showSubscriptionOverlay("cancelled");
+        return;
+      }
+      if (resp.status === 400) {
+        const d = await resp.json().catch(() => ({}));
+        err.textContent = /expired/i.test(d.detail || "") ? "This video has expired (videos are kept 90 days)." : (d.detail || "Couldn't create the link.");
+        err.style.display = "block"; return;
+      }
+      if (!resp.ok) { err.textContent = "Couldn't create the link. Try again."; err.style.display = "block"; return; }
+      const data = await resp.json();
+      const row = document.getElementById("sendVideoLinkRow");
+      document.getElementById("sendVideoLinkText").textContent = data.url;
+      document.getElementById("sendVideoCopyBtn").dataset.url = data.url;
+      document.getElementById("sendVideoPreviewBtn").dataset.url = data.url;
+      row.style.display = "block";
+      document.getElementById("sendVideoName").value = "";
+      await copyShareLink(data.url);  // copy immediately — the rep is about to paste it
+      loadSendVideoList(job);
+    } catch (e) {
+      if (e.message !== "session_expired") { err.textContent = "Couldn't create the link. Try again."; err.style.display = "block"; }
+    } finally {
+      btn.textContent = orig; btn.disabled = false;
+    }
+  });
+
+  // Copy / Preview the just-created link
+  document.getElementById("sendVideoCopyBtn")?.addEventListener("click", (e) => copyShareLink(e.currentTarget.dataset.url, e.currentTarget));
+  document.getElementById("sendVideoPreviewBtn")?.addEventListener("click", (e) => {
+    const url = e.currentTarget.dataset.url;
+    if (url) chrome.tabs.create({ url: url + (url.includes("?") ? "&" : "?") + "preview=1" });
+  });
+
+  // Sent-to list: copy / revoke (delegated)
+  document.getElementById("sendVideoList")?.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest(".share-copy-btn");
+    if (copyBtn) { copyShareLink(copyBtn.dataset.url, copyBtn); return; }
+    const revokeBtn = e.target.closest(".share-revoke-btn");
+    if (revokeBtn) {
+      if (!confirm("Revoke this link? The customer's link will stop working.")) return;
+      try {
+        const resp = await sharesApi(`/shares/${revokeBtn.dataset.id}`, { method: "DELETE" });
+        if (resp.ok || resp.status === 404) loadSendVideoList(sendVideoJob);
+      } catch (err) { /* session_expired handled */ }
+    }
+  });
+
+  // Recent Ads strip: ▶ Video opens with a fresh URL (stored one may be stale)
+  document.getElementById("recentAds")?.addEventListener("click", (e) => {
+    const vb = e.target.closest(".recent-view-btn");
+    if (vb) { e.stopPropagation(); openViewAdById(vb.dataset.apiJobId, vb.dataset.url); }
+  });
+}
+
 // ── Reel Modal ────────────────────────────────────────────────
 // Like the FB Post modal but no photo picker — only the video is posted.
 // Facebook turns a standalone video into a Reel automatically.
@@ -3166,6 +3433,13 @@ function openReelModal(job) {
   if (submitBtn) submitBtn.disabled = false;
 
   modal.style.display = 'flex';
+
+  // Fresh signed video URL (stored result_url goes stale after 7 days) — update the
+  // preview + the stored job so the submit posts a valid URL.
+  refreshJobVideoUrl(job).then(() => {
+    const ve = document.getElementById('reelVideoPreview');
+    if (ve && reelModalJob === job) ve.src = job.result_url || '';
+  }).catch(() => {});
 
   // Auto-generate caption with default theme
   generateReelCaption(job, reelCurrentTheme);
@@ -3241,6 +3515,9 @@ function openMarketplaceModal(job) {
 
   const modal = document.getElementById('marketplaceModal');
   if (!modal) return;
+
+  // Fresh signed video URL before the submit stores it (stale after 7 days).
+  refreshJobVideoUrl(job).catch(() => {});
 
   const allPhotos      = job.vehicle.photos || [];
   const photosForVideo = job.vehicle.photos_for_video || [];
@@ -3608,6 +3885,9 @@ async function init() {
     }
   };
 
+  // Send-video modal handlers (one-time wiring)
+  wireSendVideoModal();
+
   // Reel modal close handlers
   document.getElementById("closeReelModal").onclick = () => {
     document.getElementById("reelModal").style.display = "none";
@@ -3773,6 +4053,7 @@ async function restartPollingIfNeeded() {
       activeJob.progress   = 100;
       activeJob.label      = 'Complete!';
       activeJob.result_url = pollData.final_video_url;
+      activeJob.video_expired = pollData.video_expired || false;
 
       const updatedQueue = queue.map(j => j.id === activeJob.id ? activeJob : j);
       await chrome.storage.local.set({ queue: updatedQueue });
@@ -4013,6 +4294,7 @@ logoutBtn.addEventListener("click", async () => {
     'onboarding_prices', 'onboarding_waiting_detail',
     'current_generating_vin', 'userLanguage', 'dealersorbit_migrated',
     'has_imported_vehicle', 'last_main_tab', 'dealership_tab_seen',
+    'share_events_cursor',
   ]);
   userInfo.style.display = "none";
   showScreen(loginScreen);
@@ -4095,7 +4377,7 @@ async function loadRecentAds() {
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
           ${job.result_url
-        ? `<a href="${job.result_url}" target="_blank" class="btn-small">▶ Video</a>`
+        ? `<button class="btn-small recent-view-btn" data-api-job-id="${job.api_job_id || ''}" data-url="${escapeHtml(job.result_url)}">▶ Video</button>`
         : ""}
         </div>
       </div>`;
@@ -4128,7 +4410,7 @@ function renderListings(listings) {
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
           ${l.is_sold ? `<span class="recent-ad-sold">🚨 Sold</span>` : ""}
           ${l.video_url
-        ? `<a href="${l.video_url}" target="_blank" class="btn-small">▶ Video</a>`
+        ? `<button class="btn-small recent-view-btn" data-api-job-id="${l.job_id || ''}" data-url="${escapeHtml(l.video_url)}">▶ Video</button>`
         : ""}
         </div>
       </div>`;
@@ -4458,9 +4740,18 @@ function renderUnifiedCard(card) {
       progressBar = `<div class="progress-wrap">
                        <div class="progress-bar done" style="width:100%"></div>
                      </div>`;
+      // Send video shows on VIDEO jobs only (not photos-only). When the video has
+      // been deleted by the 90-day lifecycle, show a disabled "Video expired" chip.
+      const isVideoJob = job.video_type !== "photos";
+      const sendVideoBtn = !isVideoJob ? ""
+        : job.video_expired
+          ? `<span class="btn-small" style="background:#e5e7eb;color:#6b7280;cursor:default">Video expired</span>`
+          : `<button class='btn-small send-video-btn'
+                             data-job-id='${job.id}'
+                             style='background:#0ea5e9;font-size:11px'>📤 Send video</button>`;
       actionBtn = `<div class="job-actions">
                      ${job.result_url
-          ? `<a href="${job.result_url}" target="_blank" class="btn-small">▶ View Ad</a>`
+          ? `<button class="btn-small view-ad-btn" data-job-id="${job.id}">▶ View Ad</button>`
           : ""}
                      <button class="btn-small post-marketplace-btn"
                              data-job-id="${job.id}"
@@ -4478,6 +4769,7 @@ function renderUnifiedCard(card) {
                              data-job-id='${job.id}'
                              style='background:#833AB4;font-size:11px'>🎬 Reel</button>`
           : ""}
+                     ${sendVideoBtn}
                    </div>`;
     } else if (job.status === "failed") {
       badgeClass = "badge-failed";
@@ -5196,19 +5488,34 @@ async function pollActiveJob() {
       const completedRecently = currentLatestJob.added_at &&
         (Date.now() - new Date(currentLatestJob.added_at).getTime()) < 3600000;
 
-      statusEl.querySelectorAll("a").forEach(el => el.remove());
+      statusEl.querySelectorAll("a, .injected-view-btn").forEach(el => el.remove());
 
       if (currentLatestJob.result_url && completedRecently) {
         labelEl.textContent = "✓ Ad ready!";
         barEl.classList.add("done");
-        const viewBtn = document.createElement("a");
-        viewBtn.href = currentLatestJob.result_url;
-        viewBtn.target = "_blank";
+
+        const viewBtn = document.createElement("button");
         viewBtn.className = "btn-small injected-view-btn";
         viewBtn.textContent = "▶ View Ad";
         viewBtn.style.marginTop = "8px";
+        viewBtn.style.marginRight = "6px";
         viewBtn.style.display = "inline-block";
+        viewBtn.addEventListener("click", () => openViewAd(currentLatestJob));
         statusEl.appendChild(viewBtn);
+
+        if (currentLatestJob.video_type !== "photos" && !currentLatestJob.video_expired) {
+          const sendBtn = document.createElement("button");
+          sendBtn.className = "btn-small injected-view-btn";
+          sendBtn.textContent = "📤 Send video";
+          sendBtn.style.marginTop = "8px";
+          sendBtn.style.display = "inline-block";
+          sendBtn.style.background = "#0ea5e9";
+          sendBtn.addEventListener("click", () => {
+            try { chrome.permissions.request({ permissions: ['notifications'] }); } catch (_) {}
+            openSendVideoModal(currentLatestJob);
+          });
+          statusEl.appendChild(sendBtn);
+        }
       } else {
         statusEl.style.display = "none";
       }

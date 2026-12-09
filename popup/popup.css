@@ -2122,3 +2122,241 @@ body {
   margin-left: 4px;
   white-space: nowrap;
 }
+
+/* ══════════════════ Practice + Prep (step 4, session 3) ══════════════════ */
+
+/* Sub-nav (Lookup | Prep | Practice) */
+.dlr-subnav {
+  display: flex;
+  gap: 6px;
+  padding: 10px 12px 0;
+}
+.dlr-subtab {
+  flex: 1;
+  padding: 8px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #6b7280;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.dlr-subtab:hover { color: #374151; }
+.dlr-subtab.selected { color: #1a56db; background: #eff6ff; border-color: #bfdbfe; }
+
+/* Shared buttons / fields */
+.dlr-primary-btn {
+  width: 100%;
+  padding: 11px;
+  margin-top: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: #1a56db;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.dlr-primary-btn:hover { background: #1648b8; }
+.dlr-primary-btn:disabled { background: #93b4ef; cursor: default; }
+.dlr-secondary-btn {
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1a56db;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.dlr-field-label { display: block; font-size: 12px; font-weight: 600; color: #374151; margin: 12px 0 5px; }
+.dlr-textarea {
+  width: 100%;
+  min-height: 70px;
+  padding: 10px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font-size: 13px;
+  font-family: inherit;
+  box-sizing: border-box;
+  resize: vertical;
+}
+.dlr-textarea:focus { outline: none; border-color: #1a56db; }
+.dlr-form-msg { font-size: 12px; color: #b91c1c; margin-top: 8px; min-height: 16px; }
+.dlr-head-actions { display: flex; gap: 6px; }
+
+/* Lookup / prep / practice views share a 12px gutter */
+#dlrPrepView, #dlrPracticeView { padding: 0 12px 16px; }
+
+/* Picker (compact search results + chips) */
+.dlr-picker-results { margin-top: 6px; }
+.dlr-pick-card {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px; border: 1px solid #e5e7eb; border-radius: 8px;
+  margin-bottom: 6px; cursor: pointer; background: #fff;
+}
+.dlr-pick-card:hover { border-color: #1a56db; background: #f8faff; }
+.dlr-picked { margin: 2px 0 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.dlr-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 600; color: #1f2937;
+  background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 16px;
+  padding: 4px 10px;
+}
+.dlr-chip-x { border: none; background: none; color: #6b7280; cursor: pointer; font-size: 12px; padding: 0; }
+.dlr-chip-x:hover { color: #b91c1c; }
+
+/* Practice home */
+.dlr-remaining {
+  font-size: 13px; font-weight: 700; color: #111827;
+  background: #f3f4f6; border-radius: 8px; padding: 10px 12px; margin: 12px 0 4px;
+  text-align: center;
+}
+.dlr-paywall {
+  border: 1px solid #fde68a; background: #fffbeb; border-radius: 10px;
+  padding: 14px; margin: 10px 0;
+}
+.dlr-paywall-title { font-size: 14px; font-weight: 700; color: #92400e; margin-bottom: 4px; }
+.dlr-paywall-text { font-size: 12px; color: #78350f; line-height: 1.5; }
+
+.dlr-scenario-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.dlr-scenario-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 10px; border: 1px solid #e5e7eb; border-radius: 10px;
+  background: #fff; cursor: pointer; text-align: left;
+}
+.dlr-scenario-card:hover { border-color: #1a56db; background: #f8faff; }
+.dlr-scenario-card.selected { border-color: #1a56db; background: #eff6ff; box-shadow: 0 0 0 1px #1a56db inset; }
+.dlr-sc-emoji { font-size: 18px; }
+.dlr-sc-label { font-size: 12px; font-weight: 700; color: #111827; }
+.dlr-sc-desc { font-size: 10px; color: #6b7280; line-height: 1.3; }
+
+.dlr-difficulty { display: flex; gap: 6px; }
+.dlr-diff-btn {
+  flex: 1; padding: 8px; font-size: 12px; font-weight: 600; color: #374151;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; cursor: pointer;
+}
+.dlr-diff-btn.selected { color: #1a56db; background: #eff6ff; border-color: #1a56db; }
+
+.dlr-voice-toggle {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; color: #374151; margin: 12px 0 4px; cursor: pointer;
+}
+.dlr-voice-toggle input { width: 15px; height: 15px; }
+
+/* History */
+.dlr-history, .dlr-prep-list { margin-top: 4px; }
+.dlr-hist-row, .dlr-prep-row {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px; border: 1px solid #e5e7eb; border-radius: 8px;
+  margin-bottom: 6px; cursor: pointer; background: #fff;
+}
+.dlr-hist-row:hover, .dlr-prep-row:hover { border-color: #1a56db; background: #f8faff; }
+.dlr-hist-scenario, .dlr-prep-name { font-size: 13px; font-weight: 700; color: #111827; }
+.dlr-hist-sub, .dlr-prep-date { font-size: 11px; color: #6b7280; margin-top: 2px; }
+.dlr-hist-score { font-size: 14px; font-weight: 800; color: #1a56db; white-space: nowrap; }
+.dlr-hist-open { font-size: 11px; font-weight: 600; color: #9ca3af; }
+
+/* Practice session (chat) */
+.dlr-session-head { display: flex; align-items: center; gap: 10px; padding: 10px 0 6px; }
+.dlr-session-meta { font-size: 12px; font-weight: 600; color: #6b7280; margin-left: auto; }
+.dlr-chat {
+  max-height: 340px; overflow-y: auto;
+  border: 1px solid #e5e7eb; border-radius: 10px;
+  padding: 10px; background: #f9fafb; margin-bottom: 8px;
+}
+.dlr-bubble {
+  position: relative; max-width: 85%;
+  font-size: 13px; line-height: 1.45; padding: 8px 12px;
+  border-radius: 12px; margin-bottom: 8px; word-wrap: break-word;
+}
+.dlr-bubble-cust { background: #fff; border: 1px solid #e5e7eb; color: #111827; border-bottom-left-radius: 3px; }
+.dlr-bubble-rep { background: #1a56db; color: #fff; margin-left: auto; border-bottom-right-radius: 3px; }
+.dlr-replay { border: none; background: none; cursor: pointer; font-size: 12px; margin-left: 6px; padding: 0; opacity: 0.55; }
+.dlr-replay:hover { opacity: 1; }
+.dlr-session-done {
+  font-size: 12px; font-weight: 600; color: #065f46;
+  background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 8px; text-align: center;
+}
+.dlr-input-row { display: flex; gap: 6px; align-items: flex-end; }
+.dlr-chat-input {
+  flex: 1; min-height: 38px; max-height: 110px; padding: 9px 11px;
+  border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px;
+  font-family: inherit; box-sizing: border-box; resize: none;
+}
+.dlr-chat-input:focus { outline: none; border-color: #1a56db; }
+.dlr-chat-input:disabled { background: #f3f4f6; }
+.dlr-mic-btn {
+  width: 40px; height: 38px; flex-shrink: 0;
+  border: 1px solid #d1d5db; border-radius: 8px; background: #fff;
+  cursor: pointer; font-size: 16px; user-select: none; touch-action: none;
+}
+.dlr-mic-btn:hover { background: #f3f4f6; }
+.dlr-mic-btn.live { background: #fee2e2; border-color: #fca5a5; }
+.dlr-send-btn {
+  padding: 0 14px; height: 38px; flex-shrink: 0;
+  font-size: 13px; font-weight: 700; color: #fff; background: #1a56db;
+  border: none; border-radius: 8px; cursor: pointer;
+}
+.dlr-send-btn:disabled { background: #93b4ef; cursor: default; }
+.dlr-interim { font-size: 12px; color: #9ca3af; font-style: italic; min-height: 16px; margin-top: 4px; }
+.dlr-end-btn {
+  width: 100%; margin-top: 10px; padding: 10px;
+  font-size: 12px; font-weight: 700; color: #b91c1c;
+  background: #fff; border: 1px solid #fecaca; border-radius: 8px; cursor: pointer;
+}
+.dlr-end-btn:hover { background: #fef2f2; }
+.dlr-end-btn:disabled { color: #9ca3af; border-color: #e5e7eb; cursor: default; }
+
+/* Score screen */
+.dlr-score-overall { text-align: center; padding: 14px 0 6px; }
+.dlr-score-num { font-size: 44px; font-weight: 800; color: #1a56db; line-height: 1; }
+.dlr-score-den { font-size: 20px; color: #9ca3af; font-weight: 700; }
+.dlr-score-overall-label { font-size: 12px; color: #6b7280; margin-top: 2px; text-transform: uppercase; letter-spacing: 0.04em; }
+.dlr-score-summary {
+  font-size: 12px; color: #374151; line-height: 1.5;
+  background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; margin-top: 10px;
+}
+.dlr-skill { margin-bottom: 10px; }
+.dlr-skill-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; color: #374151; margin-bottom: 4px; }
+.dlr-skill-na { color: #9ca3af; font-weight: 500; font-style: italic; }
+.dlr-skill-bar { height: 7px; background: #f3f4f6; border-radius: 4px; overflow: hidden; }
+.dlr-skill-fill { height: 100%; background: #1a56db; border-radius: 4px; }
+.dlr-skill-fill-na { background: transparent; }
+.dlr-tips { margin: 6px 0 0; padding-left: 18px; }
+.dlr-tips li { font-size: 12px; color: #374151; line-height: 1.5; margin-bottom: 6px; }
+.dlr-score-actions { display: flex; gap: 8px; margin-top: 16px; align-items: stretch; }
+.dlr-score-actions .dlr-primary-btn { margin-top: 0; }
+.dlr-transcript {
+  margin-top: 14px; padding: 10px;
+  border: 1px solid #e5e7eb; border-radius: 10px; background: #f9fafb;
+}
+
+/* Prep briefing */
+.dlr-brief-notes {
+  font-size: 12px; color: #4b5563; font-style: italic;
+  background: #f9fafb; border-left: 3px solid #d1d5db; padding: 8px 10px; margin: 8px 0;
+}
+.dlr-brief-car { margin-bottom: 10px; }
+.dlr-brief-car-title { font-size: 13px; font-weight: 800; color: #1a56db; margin: 6px 0; }
+.dlr-obj {
+  border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; margin-bottom: 8px; background: #fff;
+}
+.dlr-obj-q { font-size: 12px; font-weight: 700; color: #92400e; margin-bottom: 4px; }
+.dlr-obj-a { font-size: 12px; color: #374151; line-height: 1.45; }
+.dlr-questions { margin: 4px 0 0; padding-left: 18px; }
+.dlr-questions li { font-size: 12px; color: #374151; line-height: 1.5; margin-bottom: 5px; }
+.dlr-alts-list { margin-top: 4px; }
+.dlr-alt-row { font-size: 12px; color: #374151; padding: 7px 10px; border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 6px; background: #fff; }
+
+/* Selected-vehicle banner (practice session + picked chips) */
+.dlr-car-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 13px; font-weight: 700; color: #1e3a8a;
+  background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px;
+  padding: 9px 12px; margin: 0 0 8px;
+}
+.dlr-car-banner-pick { margin-bottom: 6px; }
+.dlr-interim a { color: #1a56db; font-weight: 700; text-decoration: underline; cursor: pointer; }

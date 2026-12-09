@@ -1343,20 +1343,123 @@
     <!-- Unlocked content -->
     <div id="dlrMain" style="display:none">
 
-      <!-- Search view -->
-      <div id="dlrSearchView">
-        <div class="dlr-search-wrap">
-          <input type="text" id="dlrSearch" class="dlr-search"
-                 placeholder="Search inventory — stock #, VIN, year/make/model…"
-                 autocomplete="off">
+      <!-- Sub-nav: Lookup | Prep | Practice -->
+      <nav class="dlr-subnav" id="dlrSubnav">
+        <button class="dlr-subtab selected" id="dlrNavLookup" data-sub="lookup">Lookup</button>
+        <button class="dlr-subtab" id="dlrNavPrep" data-sub="prep">Prep</button>
+        <button class="dlr-subtab" id="dlrNavPractice" data-sub="practice">Practice</button>
+      </nav>
+
+      <!-- ── Lookup sub-view ─────────────────────────────────── -->
+      <div id="dlrLookupView">
+        <!-- Search view -->
+        <div id="dlrSearchView">
+          <div class="dlr-search-wrap">
+            <input type="text" id="dlrSearch" class="dlr-search"
+                   placeholder="Search inventory — stock #, VIN, year/make/model…"
+                   autocomplete="off">
+          </div>
+          <div id="dlrResults" class="dlr-results"></div>
         </div>
-        <div id="dlrResults" class="dlr-results"></div>
+
+        <!-- Car detail view -->
+        <div id="dlrDetailView" style="display:none">
+          <button class="btn-back" id="dlrBackToSearch">← Back to inventory</button>
+          <div id="dlrDetail" class="dlr-detail"></div>
+        </div>
       </div>
 
-      <!-- Car detail view -->
-      <div id="dlrDetailView" style="display:none">
-        <button class="btn-back" id="dlrBackToSearch">← Back to inventory</button>
-        <div id="dlrDetail" class="dlr-detail"></div>
+      <!-- ── Prep sub-view ───────────────────────────────────── -->
+      <div id="dlrPrepView" style="display:none">
+        <!-- Prep home: list + new -->
+        <div id="dlrPrepHome">
+          <button class="dlr-primary-btn" id="dlrPrepNewBtn">+ New appointment prep</button>
+          <div class="dlr-section-head"><span>Recent preps</span></div>
+          <div id="dlrPrepList" class="dlr-prep-list"><div class="dlr-muted">Loading…</div></div>
+        </div>
+
+        <!-- Prep form -->
+        <div id="dlrPrepForm" style="display:none">
+          <button class="btn-back" id="dlrPrepFormBack">← Back</button>
+          <label class="dlr-field-label">Customer first name</label>
+          <input type="text" id="dlrPrepName" class="dlr-search" maxlength="100"
+                 placeholder="e.g. Maria" autocomplete="off">
+          <label class="dlr-field-label">Cars (pick 1–3)</label>
+          <div id="dlrPrepPicked" class="dlr-picked"></div>
+          <input type="text" id="dlrPrepCarSearch" class="dlr-search"
+                 placeholder="Search inventory to add a car…" autocomplete="off">
+          <div id="dlrPrepCarResults" class="dlr-picker-results"></div>
+          <label class="dlr-field-label">Notes (trade-in, budget, who's coming, concerns)</label>
+          <textarea id="dlrPrepNotes" class="dlr-textarea" maxlength="4000"
+                    placeholder="Optional — anything you know about the appointment"></textarea>
+          <button class="dlr-primary-btn" id="dlrPrepGenBtn">Generate briefing</button>
+          <div id="dlrPrepFormMsg" class="dlr-form-msg"></div>
+        </div>
+
+        <!-- Prep briefing -->
+        <div id="dlrPrepBriefing" style="display:none">
+          <button class="btn-back" id="dlrPrepBriefingBack">← Back to preps</button>
+          <div id="dlrBriefingBody"></div>
+        </div>
+      </div>
+
+      <!-- ── Practice sub-view ───────────────────────────────── -->
+      <div id="dlrPracticeView" style="display:none">
+        <!-- Practice home -->
+        <div id="dlrPracticeHome">
+          <div id="dlrPracticeRemaining" class="dlr-remaining"></div>
+          <div id="dlrPracticePaywall" class="dlr-paywall" style="display:none"></div>
+          <div id="dlrPracticeSetup">
+            <div class="dlr-section-head"><span>Choose a scenario</span></div>
+            <div id="dlrScenarioCards" class="dlr-scenario-cards"></div>
+            <div class="dlr-section-head"><span>Difficulty</span></div>
+            <div id="dlrDifficulty" class="dlr-difficulty">
+              <button class="dlr-diff-btn" data-diff="easy">Easy</button>
+              <button class="dlr-diff-btn selected" data-diff="medium">Medium</button>
+              <button class="dlr-diff-btn" data-diff="hard">Hard</button>
+            </div>
+            <div class="dlr-section-head"><span>Car</span></div>
+            <div id="dlrPracticePicked" class="dlr-picked"></div>
+            <input type="text" id="dlrPracticeCarSearch" class="dlr-search"
+                   placeholder="Search inventory to pick a car…" autocomplete="off">
+            <div id="dlrPracticeCarResults" class="dlr-picker-results"></div>
+            <label class="dlr-voice-toggle">
+              <input type="checkbox" id="dlrVoiceToggle" checked>
+              <span>🔊 Read the customer's replies aloud</span>
+            </label>
+            <button class="dlr-primary-btn" id="dlrStartPracticeBtn">Start practice</button>
+            <div id="dlrPracticeStartMsg" class="dlr-form-msg"></div>
+          </div>
+          <div class="dlr-section-head"><span>History</span></div>
+          <div id="dlrPracticeHistory" class="dlr-history"><div class="dlr-muted">Loading…</div></div>
+        </div>
+
+        <!-- Practice session (chat) -->
+        <div id="dlrPracticeSession" style="display:none">
+          <div class="dlr-session-head">
+            <button class="btn-back" id="dlrSessionBack">← Leave</button>
+            <span id="dlrSessionMeta" class="dlr-session-meta"></span>
+          </div>
+          <div id="dlrSessionCar" class="dlr-car-banner" style="display:none"></div>
+          <div id="dlrChat" class="dlr-chat"></div>
+          <div id="dlrSessionDone" class="dlr-session-done" style="display:none">
+            Session complete — score it to see how you did.
+          </div>
+          <div class="dlr-input-row">
+            <textarea id="dlrChatInput" class="dlr-chat-input" rows="1"
+                      placeholder="Type your reply…"></textarea>
+            <button class="dlr-mic-btn" id="dlrMicBtn" title="Hold to talk">🎙️</button>
+            <button class="dlr-send-btn" id="dlrChatSend">Send</button>
+          </div>
+          <div id="dlrInterim" class="dlr-interim"></div>
+          <button class="dlr-end-btn" id="dlrEndScoreBtn">End &amp; score</button>
+        </div>
+
+        <!-- Practice score -->
+        <div id="dlrPracticeScore" style="display:none">
+          <button class="btn-back" id="dlrScoreBack">← Done</button>
+          <div id="dlrScoreBody"></div>
+        </div>
       </div>
 
     </div>

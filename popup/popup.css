@@ -2043,6 +2043,27 @@ body {
 .dlr-more { text-align: center; }
 .dlr-basic { font-style: italic; }
 
+/* "Inventory updated <date>" freshness line above Lookup results (phase 2) */
+.dlr-inv-updated {
+  font-size: 11px;
+  color: #6b7280;
+  padding: 0 12px 8px;
+}
+/* SOLD badge on inventory cards/detail/pickers (phase 2) */
+.dlr-sold-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #fff;
+  background: #dc2626;
+  border-radius: 4px;
+  padding: 1px 5px;
+  vertical-align: middle;
+}
+.dlr-card-sold { opacity: 0.72; }
+.dlr-card-sold:hover { opacity: 1; }
+
 /* Detail */
 .dlr-detail { padding: 0 12px 16px; }
 .dlr-hero {

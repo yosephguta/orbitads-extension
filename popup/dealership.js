@@ -241,6 +241,12 @@ function dlrTitle(car) {
   if (typeof vehicleTitle === "function") return vehicleTitle(car);
   return [car.year, car.make, car.model, car.trim].filter(Boolean).join(" ");
 }
+// SOLD badge — shown for any car whose status is 'sold' (kept visible in Lookup
+// with all its info; phase 2). Empty string for active cars.
+function dlrIsSold(car) { return car && car.status === "sold"; }
+function dlrSoldBadge(car) {
+  return dlrIsSold(car) ? '<span class="dlr-sold-badge">SOLD</span>' : "";
+}
 
 // ── Desk lookup ───────────────────────────────────────────────
 async function dlrSearch(q) {
@@ -256,10 +262,26 @@ async function dlrSearch(q) {
     if (resp.status === 403) { dlrShowLocked(); return; }
     if (!resp.ok) { box.innerHTML = '<div class="dlr-muted">Couldn\'t load inventory.</div>'; return; }
     const data = await resp.json();
+    dlrRenderInventoryUpdated(data.inventory_updated_at);
     dlrRenderResults(data.items || [], data.total || 0, q);
   } catch (e) {
     box.innerHTML = '<div class="dlr-muted">Couldn\'t load inventory.</div>';
   }
+}
+
+// "Inventory updated <date>" line above the Lookup results. Hidden when the
+// dealership has never completed an import (null). Dates from the backend are
+// naive UTC — parse with parseUtcDate (bug #38) when available.
+function dlrRenderInventoryUpdated(iso) {
+  const el = document.getElementById("dlrInventoryUpdated");
+  if (!el) return;
+  if (!iso) { el.style.display = "none"; el.textContent = ""; return; }
+  let d;
+  try { d = (typeof parseUtcDate === "function") ? parseUtcDate(iso) : new Date(iso); } catch (e) { d = null; }
+  if (!d || isNaN(d.getTime())) { el.style.display = "none"; return; }
+  const when = d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  el.textContent = `Inventory updated ${when}`;
+  el.style.display = "block";
 }
 
 function dlrRenderResults(items, total, q) {
@@ -280,10 +302,10 @@ function dlrRenderResults(items, total, q) {
       it.mileage ? `${Number(it.mileage).toLocaleString()} mi` : "",
     ].filter(Boolean).join(" · ");
     return `
-      <div class="dlr-card" data-id="${it.id}">
+      <div class="dlr-card${dlrIsSold(it) ? " dlr-card-sold" : ""}" data-id="${it.id}">
         ${thumb}
         <div class="dlr-card-body">
-          <div class="dlr-card-title">${dlrEsc(dlrTitle(it))}</div>
+          <div class="dlr-card-title">${dlrEsc(dlrTitle(it))} ${dlrSoldBadge(it)}</div>
           <div class="dlr-card-sub">${sub}</div>
         </div>
         <div class="dlr-card-price">${dlrEsc(dlrPrice(it.price))}</div>
@@ -402,7 +424,7 @@ function dlrRenderDetail(car, opts) {
 
   detail.innerHTML = `
     ${hero}
-    <div class="dlr-detail-title">${dlrEsc(dlrTitle(car))}</div>
+    <div class="dlr-detail-title">${dlrEsc(dlrTitle(car))} ${dlrSoldBadge(car)}</div>
     ${linksHtml}
     <div class="dlr-facts">${factsHtml}</div>
 
@@ -617,7 +639,9 @@ async function dlrPickerSearch(q, boxId, onPick) {
   if (!q) { box.innerHTML = ""; return; }
   box.innerHTML = '<div class="dlr-muted">Searching…</div>';
   try {
-    const resp = await dlrApi(`${API_BASE}/dealership/inventory?limit=12&q=${encodeURIComponent(q)}`, {});
+    // status=active excludes sold cars from the practice/prep pickers (a sold car
+    // can't be practiced — POST /practice/sessions 422s CAR_SOLD anyway).
+    const resp = await dlrApi(`${API_BASE}/dealership/inventory?limit=12&status=active&q=${encodeURIComponent(q)}`, {});
     if (resp.status === 403) { dlrShowLocked(); return; }
     if (!resp.ok) { box.innerHTML = '<div class="dlr-muted">Couldn\'t search.</div>'; return; }
     const data = await resp.json();
@@ -654,7 +678,7 @@ function dlrRenderPickedOne(boxId, car, onClear) {
   if (!car) { box.innerHTML = '<div class="dlr-muted">No car picked yet.</div>'; return; }
   const price = dlrPrice(car.price);
   box.innerHTML = `<div class="dlr-car-banner dlr-car-banner-pick">
-    <span>🚗 ${dlrEsc(dlrTitle(car))}${price ? " · " + dlrEsc(price) : ""}</span>
+    <span>🚗 ${dlrEsc(dlrTitle(car))}${price ? " · " + dlrEsc(price) : ""} ${dlrSoldBadge(car)}</span>
     <button class="dlr-chip-x" aria-label="Remove">✕</button>
   </div>`;
   box.querySelector(".dlr-chip-x")?.addEventListener("click", onClear);

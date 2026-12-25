@@ -37,14 +37,13 @@
     transform: none;
 }
 
-/* Dealership inventory page-sync button (one per inventory page) */
-.dealersorbit-page-sync-bar {
+/* Full-inventory scan button (managers/admin; one per inventory page) — phase 2 */
+.dealersorbit-scan-bar {
     display: block;
     margin: 12px 0;
     text-align: center;
 }
-
-.dealersorbit-page-sync-btn {
+.dealersorbit-scan-btn {
     display: inline-flex;
     align-items: center;
     gap: 8px;
@@ -63,12 +62,85 @@
     z-index: 9999;
     position: relative;
 }
-
-.dealersorbit-page-sync-btn:hover {
-    background: #16305c !important;
+.dealersorbit-scan-btn:hover { background: #16305c !important; }
+.dealersorbit-scan-btn:disabled { cursor: not-allowed; opacity: 0.85; }
+.dealersorbit-scan-note {
+    margin-top: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px;
+    color: #b45309;
 }
 
-.dealersorbit-page-sync-btn:disabled {
-    cursor: not-allowed;
-    opacity: 0.85;
+/* Scan progress / summary overlay */
+.dealersorbit-scan-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2147483646;
+    background: rgba(13, 31, 60, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
+.dso-scan-card {
+    width: min(440px, 92vw);
+    max-height: 82vh;
+    overflow: auto;
+    background: #ffffff;
+    border-radius: 14px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+    padding: 0;
+    color: #111827;
+}
+.dso-scan-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 18px;
+    border-bottom: 1px solid #eef0f4;
+}
+.dso-scan-title { font-size: 15px; font-weight: 700; color: #0d1f3c; }
+.dso-scan-x {
+    border: none; background: none; cursor: pointer;
+    font-size: 16px; color: #6b7280; line-height: 1; padding: 4px;
+}
+.dso-scan-body { padding: 18px; font-size: 14px; }
+.dso-scan-foot {
+    padding: 0 18px 18px;
+    display: flex; gap: 10px; flex-wrap: wrap;
+}
+.dso-scan-muted { color: #6b7280; font-size: 13px; }
+.dso-scan-sub { color: #374151; font-size: 13px; margin-bottom: 10px; }
+.dso-scan-progress { display: flex; align-items: center; gap: 12px; }
+.dso-scan-status { font-size: 14px; color: #111827; }
+.dso-scan-spin {
+    width: 20px; height: 20px; flex-shrink: 0;
+    border: 3px solid #dbe3f0; border-top-color: #1a56db;
+    border-radius: 50%;
+    animation: dso-scan-spin 0.9s linear infinite;
+}
+@keyframes dso-scan-spin { to { transform: rotate(360deg); } }
+.dso-scan-summary { font-size: 14px; color: #111827; margin-bottom: 8px; font-weight: 600; }
+.dso-scan-missing {
+    margin: 0; padding-left: 18px; max-height: 220px; overflow: auto;
+    font-size: 13px; color: #374151;
+}
+.dso-scan-missing li { margin: 2px 0; }
+.dso-scan-done { font-size: 14px; color: #166534; font-weight: 600; }
+.dso-scan-warn { font-size: 14px; color: #b45309; }
+.dso-scan-pick {
+    display: block; width: 100%; text-align: left; margin-bottom: 8px;
+    padding: 10px 12px; border: 1px solid #e5e7eb; border-radius: 8px;
+    background: #fff; cursor: pointer; font-size: 14px; color: #111827;
+}
+.dso-scan-pick:hover { border-color: #1a56db; background: #f8faff; }
+.dso-scan-stop, .dso-scan-no, .dso-scan-close-btn {
+    padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+    border: 1px solid #d1d5db; background: #fff; color: #374151;
+}
+.dso-scan-yes {
+    padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 700;
+    border: none; background: #dc2626; color: #fff;
+}
+.dso-scan-yes:hover { background: #b91c1c; }
+.dso-scan-stop:hover, .dso-scan-no:hover, .dso-scan-close-btn:hover { background: #f3f4f6; }

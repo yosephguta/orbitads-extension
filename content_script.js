@@ -550,220 +550,288 @@ function scrapeWithConfig(card, config) {
   };
 }
 
-// ── Dealership inventory page-sync button ──────────────────────
-// A dealership-plan member can push EVERY card on a config-driven inventory page
-// into their dealership inventory with one click. Reuses the exact per-card
-// extraction the import buttons use (scrapeWithConfig) — no new selectors — plus
-// a robust VIN read (the backend-adapted vin extractor is text-type, which
-// scrapeWithConfig's attribute read misses). Backend is the authoritative gate.
+// ── Full-inventory scan (phase 2) — managers / admin only ──────────────────────
+// "Scan whole inventory" asks background.js to walk the dealer's new + used
+// inventory pages in a background tab and stream progress + the sold-confirm step.
+// This content script only hosts the button + the on-page overlay; the overlay
+// reads progress/result from chrome.storage (storage.onChanged), and Stop/confirm
+// go back to background via sendMessage. No content-script onMessage handler is
+// added (bug #1 untouched). The button label is static, so there is no
+// MutationObserver label-rewrite loop (bug #80). Reps never see it; the backend
+// (require_inventory_manager / admin) is authoritative.
 
-let _pageSyncEligible = null; // null = not yet checked; cached per page load
+let _scanEligibility = null;    // null = unchecked; 'manager' | 'admin' | false
+let _scanOverlayEl = null;
+let _scanStorageListener = null;
+let _scanUiState = "idle";      // idle | running | awaiting | confirming | terminal
 
-async function pageSyncEligible() {
-  if (_pageSyncEligible !== null) return _pageSyncEligible;
+function dsoEsc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function scanEligibility() {
+  if (_scanEligibility !== null) return _scanEligibility;
   try {
-    const { user } = await chrome.storage.local.get('user');
-    // Effective plan comes from /auth/me (dealership members read 'dealership').
-    if (!user || user.purchased_plan !== 'dealership') { _pageSyncEligible = false; return false; }
-    const host = window.location.hostname.replace(/^www\./, '').toLowerCase();
-    const allowed = Array.isArray(user.allowed_config_domains) ? user.allowed_config_domains : [];
-    _pageSyncEligible = allowed.some(d => {
-      const b = String(d || '').replace(/^www\./, '').toLowerCase();
-      return b && (host === b || host.endsWith('.' + b));
-    });
-  } catch (_) {
-    _pageSyncEligible = false;
-  }
-  return _pageSyncEligible;
-}
-
-function pageSyncLabel(n) {
-  return `➕ Add this page to Dealership inventory (${n} car${n === 1 ? '' : 's'})`;
-}
-
-// Read a 17-char VIN from a card. scrapeWithConfig reads vin via getAttr, which
-// returns null for text-type vin selectors (the backend-adapted config), so pull
-// the VIN directly: configured selector (attr then text) → card data-vin → full
-// card text. Uses the config's OWN vin selector, not a new one.
-function extractCardVin(card, config) {
-  const ext = config?.inventory_page?.extractors?.vin;
-  if (ext?.selector) {
-    const el = card.querySelector(ext.selector);
-    if (el) {
-      if (ext.attribute) {
-        const a = (el.getAttribute(ext.attribute) || '').toUpperCase();
-        const m = a.match(VIN_REGEX);
-        if (m) return m[1];
-      }
-      const t = (el.innerText || el.textContent || '').toUpperCase();
-      const m = t.match(VIN_REGEX);
-      if (m) return m[1];
+    const { user } = await chrome.storage.local.get("user");
+    if (!user) { _scanEligibility = false; return false; }
+    if (user.role === "admin") { _scanEligibility = "admin"; return "admin"; }
+    if (user.role === "manager" && user.purchased_plan === "dealership") {
+      const host = location.hostname.replace(/^www\./, "").toLowerCase();
+      const allowed = Array.isArray(user.allowed_config_domains) ? user.allowed_config_domains : [];
+      const ok = allowed.some((d) => {
+        const b = String(d || "").replace(/^www\./, "").toLowerCase();
+        return b && (host === b || host.endsWith("." + b));
+      });
+      _scanEligibility = ok ? "manager" : false;
+      return _scanEligibility;
     }
-  }
-  const dv = (card.getAttribute('data-vin') || '').toUpperCase();
-  const m2 = dv.match(VIN_REGEX);
-  if (m2) return m2[1];
-  const m3 = (card.innerText || '').toUpperCase().match(VIN_REGEX);
-  if (m3) return m3[1];
-  return null;
+    _scanEligibility = false;
+  } catch (_) { _scanEligibility = false; }
+  return _scanEligibility;
 }
 
-function pageConditionFromUrl() {
-  const path = window.location.pathname.toLowerCase();
-  if (path.includes('/new-inventory') || path.includes('/new/')) return 'new';
-  if (path.includes('/used-inventory') || path.includes('/used/') ||
-      path.includes('/pre-owned') || path.includes('/certified')) return 'used';
-  return null;
-}
+// Set SYNCHRONOUSLY before any await — multiple MutationObserver ticks / init()
+// calls fire injectScanInventoryButton concurrently; without a sync lock they all
+// pass the "does a bar exist?" check (which happens before the awaits) and each
+// inserts a button → stacked duplicates. The lock + the existence check together
+// guarantee exactly one bar.
+let _scanBarPending = false;
 
-// Only real vehicle cards — those with a VDP link. The card selector also matches
-// non-vehicle widgets (e.g. dealer.com map/location tiles with no href), which we
-// must not count or sync.
-function getRealCards(config) {
+async function injectScanInventoryButton(config) {
+  if (_scanBarPending || document.querySelector(".dealersorbit-scan-bar")) return;
   const sel = config.inventory_page.card_selector;
-  const linkSel = config?.inventory_page?.extractors?.link?.selector || 'a[href]';
-  return Array.from(document.querySelectorAll(sel)).filter(card => {
-    const a = card.querySelector(linkSel) || card.querySelector('a[href]');
-    const href = a?.getAttribute('href') || a?.getAttribute('data-href') || '';
-    return href && href !== '#' && !href.toLowerCase().startsWith('javascript');
-  });
-}
-
-// Many dealer platforms (dealer.com) lazy-load the VIN/description into each card
-// only when it scrolls into view. Bring every real card into view to trigger that,
-// then wait until the VINs populate (or we plateau / time out). Restores scroll.
-async function loadLazyCardVins(config, realCards, timeoutMs = 12000) {
-  const prevScroll = window.scrollY;
-  for (const c of realCards) {
-    try { c.scrollIntoView({ block: 'center' }); } catch (_) {}
-    await sleep(70);
-  }
-  const start = Date.now();
-  let lastCount = -1, stable = 0;
-  while (Date.now() - start < timeoutMs) {
-    const withVin = realCards.filter(c => extractCardVin(c, config)).length;
-    if (withVin >= realCards.length) break;              // all loaded
-    if (withVin === lastCount) { if (++stable >= 3) break; }  // plateaued — stop waiting
-    else { stable = 0; lastCount = withVin; }
-    await sleep(400);
-  }
-  try { window.scrollTo(0, prevScroll); } catch (_) {}
-}
-
-function gatherPageVehicles(config) {
-  const cards = getRealCards(config);
-  const condition = pageConditionFromUrl();
-  return cards.map(card => {
-    const v = scrapeWithConfig(card, config);
-    const rawVin = v.vin ? String(v.vin).toUpperCase() : '';
-    const vin = VIN_REGEX.test(rawVin) ? (rawVin.match(VIN_REGEX)[1]) : extractCardVin(card, config);
-    const listing_url = (v.listing_url && v.listing_url.startsWith('http') &&
-      v.listing_url !== window.location.origin && v.listing_url !== window.location.href)
-      ? v.listing_url : null;
-    return {
-      vin: vin || null,
-      year: v.year || null,
-      make: v.make || null,
-      model: v.model || null,
-      trim: v.trim || null,
-      price: v.price || null,
-      mileage: v.mileage || null,
-      exterior_color: null,
-      interior_color: null,
-      listing_url,
-      photo_urls: Array.isArray(v.photos) ? v.photos : [],
-      condition,
-    };
-  });
-}
-
-async function injectPageSyncButton(config) {
+  const anchorCard = document.querySelector(sel);
+  if (!anchorCard) return;
+  _scanBarPending = true;   // claim synchronously, before the first await
   try {
-    const sel = config.inventory_page.card_selector;
-    const count = getRealCards(config).length;
+    const role = await scanEligibility();
+    if (!role) return;
+    if (document.querySelector(".dealersorbit-scan-bar")) return;
 
-    const existing = document.querySelector('.dealersorbit-page-sync-btn');
-    if (existing) {
-      // Keep the count fresh while idle (observer fires as cards stream in).
-      // CRITICAL: only write when the count actually changed — an unconditional
-      // textContent write every observer tick re-triggers the observer, causing an
-      // infinite mutation loop that freezes the page.
-      if (existing.dataset.state === 'idle' && existing.dataset.count !== String(count)) {
-        existing.dataset.count = String(count);
-        existing.textContent = pageSyncLabel(count);
-      }
-      return;
-    }
-    if (count === 0) return;
-    if (!(await pageSyncEligible())) return;
-    // Re-check after the await — another observer tick may have created it.
-    if (document.querySelector('.dealersorbit-page-sync-btn')) return;
-
-    const bar = document.createElement('div');
-    bar.className = 'dealersorbit-page-sync-bar';
-    const btn = document.createElement('button');
-    btn.className = 'dealersorbit-page-sync-btn';
-    btn.dataset.state = 'idle';
-    btn.dataset.count = String(count);
-    btn.textContent = pageSyncLabel(count);
-    btn.title = 'Sync every vehicle on this page to your dealership inventory';
-    btn.addEventListener('click', () => handlePageSyncClick(btn, config));
+    const bar = document.createElement("div");
+    bar.className = "dealersorbit-scan-bar";
+    const btn = document.createElement("button");
+    btn.className = "dealersorbit-scan-btn";
+    btn.textContent = "🔄 Scan whole inventory";
+    btn.title = "Scan every new & used vehicle on this site into your dealership inventory";
+    btn.addEventListener("click", () => openScanOverlay(config, role));
     bar.appendChild(btn);
 
-    const first = document.querySelector(sel);
-    const anchor = first?.parentElement || first;
-    if (anchor) anchor.insertAdjacentElement('beforebegin', bar);
-  } catch (e) {
-    console.log('DealersOrbit: page-sync button inject skipped:', e);
-  }
+    // "Last scan didn't finish." note (set by background when a run was stopped/errored).
+    try {
+      const { inventory_scan_incomplete } = await chrome.storage.local.get("inventory_scan_incomplete");
+      if (inventory_scan_incomplete) {
+        const note = document.createElement("div");
+        note.className = "dealersorbit-scan-note";
+        note.textContent = "Last scan didn't finish — run it again to complete it.";
+        bar.appendChild(note);
+      }
+    } catch (_) {}
+
+    if (document.querySelector(".dealersorbit-scan-bar")) return;
+    const anchor = anchorCard.parentElement || anchorCard;
+    anchor.insertAdjacentElement("beforebegin", bar);
+  } catch (e) { /* never break the page */ }
+  finally { _scanBarPending = false; }
 }
 
-async function handlePageSyncClick(btn, config) {
-  if (btn.disabled) return;
-  btn.disabled = true;
-  btn.dataset.state = 'busy';
-  btn.style.background = '#6b7280';
+function openScanOverlay(config, role) {
+  if (_scanOverlayEl) return;
+  _scanUiState = "idle";
+  const ov = document.createElement("div");
+  ov.className = "dealersorbit-scan-overlay";
+  ov.innerHTML = `
+    <div class="dso-scan-card">
+      <div class="dso-scan-head">
+        <span class="dso-scan-title">Scan whole inventory</span>
+        <button class="dso-scan-x" aria-label="Close">✕</button>
+      </div>
+      <div class="dso-scan-body"></div>
+      <div class="dso-scan-foot"></div>
+    </div>`;
+  document.body.appendChild(ov);
+  _scanOverlayEl = ov;
+  ov.querySelector(".dso-scan-x").addEventListener("click", closeScanOverlay);
 
-  const finish = (text, color) => {
-    btn.textContent = text;
-    btn.style.background = color || '';
-    btn.dataset.state = 'done';
-    btn.disabled = false;
-  };
+  const body = ov.querySelector(".dso-scan-body");
+  const foot = ov.querySelector(".dso-scan-foot");
+  if (role === "admin") renderScanPicker(config, body, foot);
+  else startScanRun(config, null, body, foot);
+}
 
-  try {
-    // Dealer.com (and others) lazy-load VINs — scroll every card into view first.
-    const realCards = getRealCards(config);
-    const n = realCards.length;
-    btn.textContent = `Loading ${n} car${n === 1 ? '' : 's'}…`;
-    await loadLazyCardVins(config, realCards);
+function closeScanOverlay() {
+  // Dismissing mid-scan cancels the background run (no zombie scan without any UI).
+  if (_scanUiState === "running") { try { chrome.runtime.sendMessage({ type: "INVENTORY_SCAN_CANCEL" }); } catch (_) {} }
+  if (_scanStorageListener) { try { chrome.storage.onChanged.removeListener(_scanStorageListener); } catch (_) {} _scanStorageListener = null; }
+  if (_scanOverlayEl) { _scanOverlayEl.remove(); _scanOverlayEl = null; }
+  _scanUiState = "idle";
+}
 
-    const vehicles = gatherPageVehicles(config);
-    btn.textContent = `Syncing ${vehicles.length} car${vehicles.length === 1 ? '' : 's'}…`;
+function _scanBindClose(foot) {
+  foot.querySelector(".dso-scan-close-btn")?.addEventListener("click", closeScanOverlay);
+}
 
-    const resp = await chrome.runtime.sendMessage({
-      type: 'SYNC_INVENTORY_PAGE',
-      source_page_url: window.location.href,
-      vehicles,
-    });
-    if (resp?.success && resp.result) {
-      const r = resp.result;
-      const created = r.created || 0;
-      const updated = r.updated || 0;
-      const skipped = Array.isArray(r.skipped) ? r.skipped.length : (r.skipped || 0);
-      finish(`✓ ${created + updated} added (${created} new, ${updated} updated, ${skipped} skipped)`, '#16a34a');
-    } else if (resp?.status === 403) {
-      finish('Dealership plan required', '#f59e0b');
-    } else if (resp?.status === 404 || resp?.network) {
-      finish("Inventory sync isn't available yet", '#f59e0b');
-    } else {
-      finish("Couldn't sync this page", '#dc2626');
-    }
-  } catch (err) {
-    // sendMessage can reject if the SW is gone / context invalidated — never throw.
-    console.error('DealersOrbit: page sync failed:', err);
-    finish("Inventory sync isn't available yet", '#f59e0b');
+async function renderScanPicker(config, body, foot) {
+  body.innerHTML = '<div class="dso-scan-muted">Finding dealerships for this site…</div>';
+  foot.innerHTML = "";
+  let resp;
+  try { resp = await chrome.runtime.sendMessage({ type: "INVENTORY_SCAN_LIST_DEALERSHIPS", domain: location.hostname }); }
+  catch (_) { resp = null; }
+  const list = (resp && resp.dealerships) || [];
+  if (!list.length) {
+    body.innerHTML = '<div class="dso-scan-muted">No dealership on this account matches this site. Set the dealership\'s website in the dashboard first.</div>';
+    foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+    return;
   }
+  body.innerHTML = '<div class="dso-scan-sub">Pick the dealership to scan into:</div>' +
+    list.map((d) => `<button class="dso-scan-pick" data-id="${d.id}">${dsoEsc(d.name)}</button>`).join("");
+  foot.innerHTML = "";
+  body.querySelectorAll(".dso-scan-pick").forEach((b) => {
+    b.addEventListener("click", () => startScanRun(config, parseInt(b.dataset.id, 10), body, foot));
+  });
+}
+
+function startScanRun(config, dealershipId, body, foot) {
+  _scanUiState = "running";
+  body.innerHTML = '<div class="dso-scan-progress"><div class="dso-scan-spin"></div><div class="dso-scan-status">Starting…</div></div>';
+  foot.innerHTML = '<button class="dso-scan-stop">Stop</button>';
+  foot.querySelector(".dso-scan-stop").addEventListener("click", () => {
+    try { chrome.runtime.sendMessage({ type: "INVENTORY_SCAN_CANCEL" }); } catch (_) {}
+    const s = body.querySelector(".dso-scan-status"); if (s) s.textContent = "Stopping…";
+  });
+
+  if (_scanStorageListener) { try { chrome.storage.onChanged.removeListener(_scanStorageListener); } catch (_) {} }
+  _scanStorageListener = (changes, area) => {
+    if (area !== "local" || !_scanOverlayEl) return;
+    if (changes.inventory_scan_progress) renderScanProgress(changes.inventory_scan_progress.newValue, body);
+    if (changes.inventory_scan_result && changes.inventory_scan_result.newValue) renderScanResult(changes.inventory_scan_result.newValue, body, foot);
+  };
+  chrome.storage.onChanged.addListener(_scanStorageListener);
+
+  chrome.runtime.sendMessage({
+    type: "INVENTORY_SCAN_START",
+    domain: location.hostname,
+    origin: location.origin,
+    dealership_id: dealershipId,
+  }).then((res) => {
+    if (!_scanOverlayEl) return;
+    if (res && res.error) {
+      if (res.error === "already_running") return;   // storage events still drive the UI
+      const msg = res.error === "forbidden" ? "You don't have permission to scan this dealership."
+        : res.error === "no_token" ? "Please sign in again."
+        : "Couldn't start the scan. Try again.";
+      body.innerHTML = `<div class="dso-scan-warn">${dsoEsc(msg)}</div>`;
+      foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+      _scanUiState = "terminal";
+    } else if (res && res.status) {
+      renderScanResult(res, body, foot);           // idempotent with the storage event
+    }
+  }).catch(() => {});
+}
+
+function renderScanProgress(p, body) {
+  if (_scanUiState !== "running") return;
+  if (!p || p.finished) return;
+  const status = body.querySelector(".dso-scan-status");
+  if (!status) return;
+  if (p.phase === "finishing") { status.textContent = "Finishing up…"; return; }
+  const cond = p.condition ? (p.condition === "new" ? "new" : "used") : "";
+  const pageStr = p.total_pages ? `page ${p.page} of ${p.total_pages}` : (p.page ? `page ${p.page}` : "starting");
+  status.textContent = `Scanning ${cond}${cond ? " · " : ""}${pageStr} · ${p.cars || 0} cars so far`;
+}
+
+function renderScanResult(r, body, foot) {
+  if (!r) return;
+  if (r.confirmed) {
+    _scanUiState = "terminal";
+    body.innerHTML = `<div class="dso-scan-done">✓ Done. ${r.marked_sold || 0} car${r.marked_sold === 1 ? "" : "s"} marked sold.</div>`;
+    foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+    return;
+  }
+  if (_scanUiState === "terminal" || _scanUiState === "confirming") return;
+  if (r.cancelled) {
+    _scanUiState = "terminal";
+    body.innerHTML = `<div class="dso-scan-warn">Scan stopped. ${r.cars_seen || 0} cars were added/updated. Nothing was marked sold.</div>`;
+    foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+    return;
+  }
+  if (r.sanity_blocked) {
+    _scanUiState = "terminal";
+    body.innerHTML = '<div class="dso-scan-warn">This scan found far fewer cars than last time. The dealer\'s website may have changed. Nothing was marked sold.</div>';
+    foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+    return;
+  }
+  if (r.needs_confirm) {
+    _scanUiState = "awaiting";
+    const missing = r.missing_cars || [];
+    const listHtml = missing.map((m) => {
+      const t = [m.year, m.make, m.model, m.trim].filter(Boolean).join(" ");
+      return `<li>${dsoEsc(t)}${m.stock_number ? " · #" + dsoEsc(m.stock_number) : ""}</li>`;
+    }).join("");
+    body.innerHTML = `
+      <div class="dso-scan-summary">${dsoEsc(r.summary_text || "Some cars are no longer listed. Mark them sold?")}</div>
+      <ul class="dso-scan-missing">${listHtml}</ul>`;
+    foot.innerHTML = `
+      <button class="dso-scan-yes">Yes, mark sold</button>
+      <button class="dso-scan-no">No, just add &amp; update</button>`;
+    foot.querySelector(".dso-scan-yes").addEventListener("click", () => confirmScan(true, body, foot));
+    foot.querySelector(".dso-scan-no").addEventListener("click", () => confirmScan(false, body, foot));
+    return;
+  }
+  // applied (complete or incomplete), nothing missing
+  _scanUiState = "terminal";
+  body.innerHTML = `<div class="dso-scan-done">✓ Scan complete. ${dsoEsc(r.summary_text || ((r.cars_seen || 0) + " cars found."))}</div>`;
+  foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+}
+
+function confirmScan(markSold, body, foot) {
+  _scanUiState = "confirming";
+  body.innerHTML = '<div class="dso-scan-muted">Applying…</div>';
+  foot.innerHTML = "";
+  chrome.runtime.sendMessage({ type: "INVENTORY_SCAN_CONFIRM", mark_sold: markSold })
+    .then((res) => {
+      renderScanResult({ confirmed: true, marked_sold: (res && res.marked_sold) || 0 }, body, foot);
+    })
+    .catch(() => {
+      _scanUiState = "terminal";
+      body.innerHTML = '<div class="dso-scan-warn">Couldn\'t apply. Try again.</div>';
+      foot.innerHTML = '<button class="dso-scan-close-btn">Close</button>'; _scanBindClose(foot);
+    });
+}
+
+// Fetch the public dealer config for this domain (scan path — not domain-restricted).
+async function getScanConfig() {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ type: "GET_CONFIG_FOR_SCAN", domain: window.location.hostname },
+        (resp) => resolve(resp?.config || null));
+    } catch (_) { resolve(null); }
+  });
+}
+
+// Admin (or a manager whose per-user config didn't load) can still scan: fetch the
+// public config and, if this is an inventory page, inject only the scan button.
+async function maybeInjectAdminScanButton() {
+  try {
+    const role = await scanEligibility();
+    if (!role) return;
+    const cfg = await getScanConfig();
+    if (!cfg || !cfg.inventory_page) return;
+    const sel = cfg.inventory_page.card_selector;
+    const url = window.location.pathname;
+    const patterns = cfg.inventory_page.url_patterns || [];
+    const onInventory = () =>
+      document.querySelectorAll(sel).length >= 2 || patterns.some((p) => url.includes(p));
+    if (!onInventory()) {
+      // cards may stream in late — retry once after a short delay
+      await sleep(3000);
+      if (!onInventory()) return;
+    }
+    injectScanInventoryButton(cfg);
+    const observer = new MutationObserver(() => injectScanInventoryButton(cfg));
+    observer.observe(document.body, { childList: true, subtree: true });
+  } catch (_) { /* never break the page */ }
 }
 
 function injectConfigDrivenButtons(cards, config) {
@@ -2812,7 +2880,10 @@ async function init() {
   const config = await getDealershipConfig();
 
   if (!config) {
-    // No config for this domain — don't inject anything
+    // No per-user config (e.g. admin, who isn't a member of this dealership) — but
+    // an eligible scanner can still "Scan whole inventory". Fetch the public dealer
+    // config just to inject the scan button on inventory pages (phase 2).
+    await maybeInjectAdminScanButton();
     return;
   }
 
@@ -2975,10 +3046,10 @@ async function init() {
     const sel = cfg.inventory_page.card_selector;
     const existing = Array.from(document.querySelectorAll(sel));
     if (existing.length > 0) injectConfigDrivenButtons(existing, cfg);
-    injectPageSyncButton(cfg);  // one page-level "Add this page to inventory" button
+    injectScanInventoryButton(cfg);  // manager/admin "Scan whole inventory" (phase 2)
     const observer = new MutationObserver(() => {
       injectConfigDrivenButtons(Array.from(document.querySelectorAll(sel)), cfg);
-      injectPageSyncButton(cfg);
+      injectScanInventoryButton(cfg);
     });
     observer.observe(document.body, { childList: true, subtree: true });
   }

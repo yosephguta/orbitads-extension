@@ -489,35 +489,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // Dealership inventory sync — the content-script "Add this page to inventory"
-  // button sends every card on a config-driven inventory page here. We forward it
-  // to the backend (authoritative gate: require_dealership_member + domain check).
-  // Never throws — the content script shows the status inline. No queue entry, no
-  // classification, no trial counter, no VDP tabs.
-  if (message.type === "SYNC_INVENTORY_PAGE") {
-    (async () => {
-      try {
-        const resp = await apiFetch('/dealership/inventory/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            source_page_url: message.source_page_url,
-            vehicles: message.vehicles || [],
-          }),
-        });
-        if (resp.status === 403) { sendResponse({ success: false, status: 403 }); return; }
-        if (resp.status === 404) { sendResponse({ success: false, status: 404 }); return; }
-        if (!resp.ok) { sendResponse({ success: false, status: resp.status }); return; }
-        const data = await resp.json();
-        sendResponse({ success: true, result: data });
-      } catch (e) {
-        // Network failure / older prod backend without the endpoint.
-        console.error('DealersOrbit: inventory sync failed:', e);
-        sendResponse({ success: false, network: true });
-      }
-    })();
-    return true;
-  }
+  // (Phase 2) The old per-page "Add this page to inventory" sync was removed in
+  // favor of "Scan whole inventory" (INVENTORY_SCAN_* below). The backend /sync
+  // endpoint stays for older installed extension versions during the store rollout.
 
   // Dealership tab — capture a car's detail-page (VDP) specs. The popup sends the
   // row's listing_url; we open it in an inactive background tab, read the DDC.WS.state
@@ -528,6 +502,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       const result = await captureVdpSpecs(message.listing_url);
       sendResponse(result);
+    })();
+    return true;
+  }
+
+  // Scan-button config lookup (phase 2): return the adapted backend config for a
+  // domain WITHOUT the per-user domain restriction. Used only to decide whether to
+  // show "Scan whole inventory" to an admin (who has no per-user config for the
+  // dealer's domain). The config endpoint is public read-only data; the button and
+  // every inventory WRITE stay gated by role (require_inventory_manager / admin).
+  if (message.type === "GET_CONFIG_FOR_SCAN") {
+    (async () => {
+      try {
+        const data = await fetchDealerConfigForDomain(message.domain);
+        if (data && data.found && data.config) {
+          sendResponse({ config: adaptBackendConfig(data.config, message.domain) });
+        } else {
+          sendResponse({ config: null });
+        }
+      } catch (e) { sendResponse({ config: null }); }
     })();
     return true;
   }
@@ -913,6 +906,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     runCheckListings()
       .then(result => sendResponse({ sold_ids: result.sold || [] }))
       .catch(() => sendResponse({ sold_ids: [] }));
+    return true;
+  }
+
+  // ── Full-inventory scan (phase 2) ────────────────────────────
+  // The content-script "Scan whole inventory" button (managers/admin) drives a
+  // whole-lot scan: background opens ONE inactive tab, walks the new + used
+  // inventory pages via the dealer config's pagination, extracts each card
+  // (incl. price lines + Carfax), batches them to /imports/{id}/vehicles, then
+  // finishes + offers the sold-confirm step. Progress + the final summary stream
+  // via chrome.storage.local (inventory_scan_progress / inventory_scan_result),
+  // so the content-script overlay reads them via storage.onChanged — no extra
+  // onMessage listener anywhere (bug #1 untouched).
+  if (message.type === "INVENTORY_SCAN_LIST_DEALERSHIPS") {
+    listScanDealerships(message.domain)
+      .then(result => sendResponse(result))
+      .catch(() => sendResponse({ error: "exception", dealerships: [] }));
+    return true;
+  }
+  if (message.type === "INVENTORY_SCAN_START") {
+    runInventoryScan({ domain: message.domain, dealershipId: message.dealership_id || null })
+      .then(result => sendResponse(result))
+      .catch((e) => { console.error("DealersOrbit: inventory scan error:", e); sendResponse({ error: "exception" }); });
+    return true;
+  }
+  if (message.type === "INVENTORY_SCAN_CANCEL") {
+    _scanCancel = true;
+    sendResponse({ cancelling: true });
+    return true;
+  }
+  if (message.type === "INVENTORY_SCAN_CONFIRM") {
+    confirmInventoryScanSold(!!message.mark_sold)
+      .then(result => sendResponse(result))
+      .catch(() => sendResponse({ error: "exception" }));
     return true;
   }
 
@@ -3842,4 +3868,554 @@ async function saveQueue(localQueue) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+
+// ══ Full-inventory scan engine (phase 2) ══════════════════════════════════════
+// Managers (their own dealership) and admin (any dealership they pick) can scan a
+// dealer's WHOLE lot from a config-driven inventory page. We mirror the Check
+// Listings engine: ONE inactive tab, navigated page→page through the new + used
+// inventory pages using the dealer config's pagination, extracting each card
+// (year/make/model, VIN, price, every price line, Carfax, photos) and batching
+// ≤50 to /imports/{id}/vehicles. On finish we run the backend summary + sold
+// sanity check and, if cars went missing from a COMPLETE scan, surface the
+// confirm-sold step. Progress + the final summary stream via chrome.storage.local
+// (inventory_scan_progress / inventory_scan_result); the content-script overlay
+// reads them via storage.onChanged — no extra onMessage listener (bug #1 safe).
+
+let _scanCancel  = false;
+let _scanRunning = false;
+let _scanTabId   = null;
+let _scanCtx     = null;   // { base, importId } kept for the sold-confirm step
+
+const SCAN_MAX_PAGES_PER_COND = 60;   // safety cap (~1000 cars/condition)
+const SCAN_BATCH = 50;                // backend caps vehicles/batch at 50
+const SCAN_PAGE_PAUSE_MS = 900;       // be gentle — one page at a time
+const SCAN_RENDER_WAIT_MS = 600;      // small settle after load; the MAIN reader polls
+
+// Car makes — mirror content_script.js CAR_MAKES (passed into the injected
+// extractor so it can parse year/make/model off the card title; NHTSA corrects
+// and fills the rest from the VIN on the backend).
+const SCAN_CAR_MAKES = [
+  "acura", "alfa", "audi", "bmw", "buick", "cadillac", "chevrolet", "chevy",
+  "chrysler", "dodge", "ferrari", "fiat", "ford", "genesis", "gmc", "honda",
+  "hyundai", "infiniti", "jaguar", "jeep", "kia", "lamborghini", "land rover",
+  "lexus", "lincoln", "maserati", "mazda", "mercedes", "mini", "mitsubishi",
+  "nissan", "porsche", "ram", "rivian", "rolls", "subaru", "tesla", "toyota",
+  "volkswagen", "volvo", "vw",
+];
+
+function _scanSetProgress(p) { return chrome.storage.local.set({ inventory_scan_progress: p }); }
+function _scanSetResult(r)   { return chrome.storage.local.set({ inventory_scan_result: r }); }
+function _scanApiBase(dealershipId) {
+  return dealershipId
+    ? `/admin/dealerships/${dealershipId}/inventory`
+    : `/dealership/inventory`;
+}
+
+// Admin dealership picker: dealerships whose website_url host matches this domain.
+async function listScanDealerships(domain) {
+  const host = String(domain || "").replace(/^www\./, "").toLowerCase();
+  try {
+    const resp = await apiFetch("/admin/dealerships");
+    if (resp.status === 401) { await handleExpiredToken((await chrome.storage.local.get("token")).token); return { error: "unauthorized", dealerships: [] }; }
+    if (resp.status === 403) { return { error: "forbidden", dealerships: [] }; }
+    if (!resp.ok) return { error: "fetch_failed", dealerships: [] };
+    const all = await resp.json();
+    const matched = (Array.isArray(all) ? all : []).filter(d => {
+      let w = String(d.website_url || "").toLowerCase();
+      if (!w) return false;
+      try { w = new URL(w.startsWith("http") ? w : "https://" + w).hostname; } catch (_) {}
+      w = w.replace(/^www\./, "");
+      return w === host || host.endsWith("." + w) || w.endsWith("." + host);
+    }).map(d => ({ id: d.id, name: d.dealership_name || d.dealer_group || ("Dealership " + d.id) }));
+    return { dealerships: matched };
+  } catch (e) {
+    return { error: "exception", dealerships: [] };
+  }
+}
+
+// Build the executeScript extractor args from the resolved dealer config.
+function _scanExtractorArgs(inv) {
+  const fields = inv.fields || {};
+  return {
+    cardSelector:  inv.vehicle_cards || "li.vehicle-card",
+    linkSelector:  fields.listing_url || "a",
+    vinSelector:   fields.vin || null,
+    titleSelector: fields.title || fields.year || fields.make || fields.model ||
+                   "h2, h3, [class*='vehicle-title']",
+    priceSelector: fields.price || null,
+    mileageSelector: fields.mileage || "[class*='mileage'], .highlight-badge",
+    photoSelector: fields.image || "img",
+    carfaxSelector: fields.carfax ||
+      "a.carfax[href*='carfax.com/vehiclehistory/'], a[href*='carfax.com/vehiclehistory/']",
+    priceLines: inv.price_lines || null,   // { container, label_selector, value_selector, skip_selector }
+    pagination: inv.pagination || {},      // { mode, param, page_size, next_selector, total_count_selector }
+    makes: SCAN_CAR_MAKES,
+  };
+}
+
+async function runInventoryScan({ domain, origin, dealershipId }) {
+  if (_scanRunning) return { error: "already_running" };
+  _scanRunning = true; _scanCancel = false; _scanCtx = null;
+  await chrome.storage.local.remove("inventory_scan_result");
+
+  try {
+    const { token } = await chrome.storage.local.get("token");
+    if (!token) { return { error: "no_token" }; }
+
+    // Resolve the dealer config (pagination + selectors + scan paths).
+    const cfgData = await fetchDealerConfigForDomain(domain);
+    const inv = (cfgData && cfgData.found && cfgData.config && cfgData.config.inventory) || {};
+    const pagination = inv.pagination || {};
+    const extractorArgs = _scanExtractorArgs(inv);
+
+    const base = _scanApiBase(dealershipId);
+    const baseOrigin = (origin || (`https://${String(domain).replace(/^www\./, "")}`)).replace(/\/+$/, "");
+
+    // Start paths: config-provided (per condition), else the dealer.com defaults.
+    let startPaths = Array.isArray(inv.scan_paths) && inv.scan_paths.length ? inv.scan_paths : null;
+    if (!startPaths) {
+      startPaths = [
+        { condition: "new",  path: "/new-inventory/index.htm" },
+        { condition: "used", path: "/used-inventory/index.htm" },
+      ];
+    }
+
+    // Create the import run.
+    let importId;
+    try {
+      const r = await apiFetch(`${base}/imports`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "full_scan" }),
+      });
+      if (r.status === 401) { await handleExpiredToken(token); return { error: "unauthorized" }; }
+      if (r.status === 403) { return { error: "forbidden" }; }
+      if (!r.ok) return { error: "create_failed", status: r.status };
+      importId = (await r.json()).import_id;
+    } catch (e) { return { error: "create_failed" }; }
+    if (!importId) return { error: "create_failed" };
+    _scanCtx = { base, importId };
+
+    // Open ONE inactive tab (keeps the manager's cookies/clearance; stays out of
+    // the way while their current tab keeps the progress overlay).
+    let tab;
+    try { tab = await chrome.tabs.create({ url: "about:blank", active: false }); }
+    catch { return { error: "tab_failed" }; }
+    _scanTabId = tab.id;
+    const tabId = tab.id;
+    if (!tabId) { _scanTabId = null; return { error: "tab_failed" }; }
+
+    let carsSeen = 0, pagesDone = 0, pagesExpected = 0, scanError = false;
+    await _scanSetProgress({ running: true, phase: "scanning", condition: startPaths[0]?.condition || null,
+      page: 0, total_pages: null, cars: 0, finished: false, cancelled: false });
+
+    for (const sp of startPaths) {
+      if (_scanCancel) break;
+      const condition = sp.condition || null;
+      const startUrl = baseOrigin + sp.path;
+      const sep = startUrl.includes("?") ? "&" : "?";
+      const pageSize = parseInt(pagination.page_size, 10) || 0;
+      const param = pagination.param || "start";
+      const nextMode = pagination.next_selector ? "next_link" : (pagination.mode || "url_param");
+
+      let url = startUrl, pageIdx = 0, total = null, condSeen = 0;
+      const visited = new Set();
+
+      while (!_scanCancel && pageIdx < SCAN_MAX_PAGES_PER_COND) {
+        if (visited.has(url)) break;   // loop guard (disabled "next" pointing to self)
+        visited.add(url);
+
+        let res;
+        try {
+          await chrome.tabs.update(tabId, { url });
+          await waitForTabLoad(tabId);
+          await sleep(SCAN_RENDER_WAIT_MS);
+          // Extract in the page's isolated world: the extractor parses the dealer.com
+          // DDC JSON island from the page HTML (hydration-proof), falling back to DOM
+          // card scraping for non-DDC configs. (MAIN-world window.DDC reads proved
+          // unreliable on the live site, so we parse the HTML text instead.)
+          res = (await chrome.scripting.executeScript({
+            target: { tabId }, func: extractInventoryPage, args: [extractorArgs],
+          }))?.[0]?.result;
+        } catch (e) {
+          console.warn("DealersOrbit: scan page failed:", e);
+          scanError = true; break;
+        }
+        if (!res) { scanError = true; break; }
+
+        if (res.totalCount) total = res.totalCount;
+        const vehicles = (res.vehicles || []).map(v => ({ ...v, condition }));
+        console.log(`DealersOrbit scan: ${condition} p${pageIdx + 1} ${url} → ${vehicles.length} cars (src=${res.source}), next=${res.nextUrl ? "yes" : "no"}, total=${res.totalCount}`);
+
+        // Batch ≤50 to the backend.
+        let pageCreated = 0, pageUpdated = 0;
+        for (let i = 0; i < vehicles.length; i += SCAN_BATCH) {
+          if (_scanCancel) break;
+          const chunk = vehicles.slice(i, i + SCAN_BATCH);
+          try {
+            const vr = await apiFetch(`${base}/imports/${importId}/vehicles`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ vehicles: chunk, page_url: url }),
+            });
+            if (vr.status === 401) { await handleExpiredToken(token); scanError = true; break; }
+            if (!vr.ok) { scanError = true; console.warn(`DealersOrbit scan: batch failed ${vr.status}`); }
+            else { try { const j = await vr.json(); pageCreated += j.created || 0; pageUpdated += j.updated || 0; } catch (_) {} }
+          } catch (e) { scanError = true; }
+        }
+        console.log(`DealersOrbit scan: batch saved +${pageCreated} new, ${pageUpdated} updated`);
+
+        carsSeen += vehicles.length; condSeen += vehicles.length;
+        pageIdx += 1; pagesDone += 1;
+        const totalPages = (total && pageSize) ? Math.ceil(total / pageSize) : null;
+        await _scanSetProgress({ running: true, phase: "scanning", condition,
+          page: pageIdx, total_pages: totalPages, cars: carsSeen, finished: false, cancelled: false });
+
+        // Decide the next page.
+        if (nextMode === "next_link") {
+          if (!res.nextUrl) break;
+          url = res.nextUrl;
+        } else {
+          if ((res.cardCount || 0) === 0) break;      // empty page → end of this condition
+          if (total && condSeen >= total) break;      // saw this condition's whole count
+          if (!pageSize) break;                        // can't compute next → single page
+          url = startUrl + sep + param + "=" + (pageIdx * pageSize);
+        }
+        await sleep(SCAN_PAGE_PAUSE_MS);
+      }
+      if (total && pageSize) pagesExpected += Math.ceil(total / pageSize);
+    }
+
+    const cancelled = _scanCancel;
+    try { if (_scanTabId) await chrome.tabs.remove(_scanTabId); } catch (_) {}
+    _scanTabId = null;
+
+    // Finish: a COMPLETE run (not cancelled, no page/batch error) is the only one
+    // that can mark cars sold — the backend enforces this + the <70% sanity block.
+    const complete = !cancelled && !scanError;
+    await _scanSetProgress({ running: true, phase: "finishing", cars: carsSeen, finished: false, cancelled });
+
+    let finishData = null;
+    try {
+      const fr = await apiFetch(`${base}/imports/${importId}/finish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ complete, pages_expected: pagesExpected || null, pages_done: pagesDone }),
+      });
+      if (fr.ok) finishData = await fr.json();
+    } catch (e) { /* fall through to a generic result */ }
+
+    await _scanSetProgress({ running: false, phase: "done", cars: carsSeen, finished: true, cancelled });
+
+    // Incomplete runs show "Last scan didn't finish." on the next open; a complete
+    // run clears that marker.
+    if (complete) await chrome.storage.local.remove("inventory_scan_incomplete");
+    else await chrome.storage.local.set({ inventory_scan_incomplete: { at: Date.now(), reason: cancelled ? "cancelled" : "error" } });
+
+    const status = finishData?.status || (complete ? "applied" : "applied");
+    const result = {
+      ok: !!finishData,
+      status,
+      complete,
+      cancelled,
+      scan_error: scanError,
+      cars_seen: carsSeen,
+      counts: finishData?.counts || null,
+      summary_text: finishData?.summary_text || null,
+      missing_cars: finishData?.missing_cars || [],
+      sanity_blocked: !!finishData?.sanity_blocked,
+      needs_confirm: status === "awaiting_confirmation",
+      import_id: importId,
+    };
+    await _scanSetResult(result);
+    if (status !== "awaiting_confirmation") _scanCtx = null;   // nothing left to confirm
+    return result;
+  } catch (e) {
+    console.error("DealersOrbit: inventory scan crashed:", e);
+    await _scanSetProgress({ running: false, phase: "done", finished: true, cancelled: _scanCancel, error: true });
+    return { error: "exception" };
+  } finally {
+    _scanRunning = false;
+    try { if (_scanTabId) { await chrome.tabs.remove(_scanTabId); _scanTabId = null; } } catch (_) {}
+  }
+}
+
+// Apply (or decline) the sold step for the just-finished awaiting-confirmation run.
+async function confirmInventoryScanSold(markSold) {
+  if (!_scanCtx || !_scanCtx.importId) return { error: "no_pending" };
+  const { base, importId } = _scanCtx;
+  try {
+    const r = await apiFetch(`${base}/imports/${importId}/confirm-sold`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mark_sold: !!markSold }),
+    });
+    if (!r.ok) return { error: "confirm_failed", status: r.status };
+    const data = await r.json();
+    _scanCtx = null;
+    const result = { ok: true, status: data.status, marked_sold: data.marked_sold || 0, confirmed: true };
+    await _scanSetResult(result);
+    return result;
+  } catch (e) {
+    return { error: "exception" };
+  }
+}
+
+// ── Injected page extractor (self-contained; runs in the scanned tab) ──────────
+// PRIMARY: parse dealer.com's DDC JSON data island straight from the page HTML text
+// (document.documentElement.innerHTML holds the inline `DDC.WS.state[...] = {...}`
+// assignments with the full inventory — present in the server HTML regardless of
+// hydration, so this is hydration-proof, needs no scroll/MAIN-world, and is fast).
+// Statically verified against saved JBA card-grid HTML (20/20/21/20 cars with full
+// price lines + Carfax + stock#). FALLBACK: DOM card scraping (hydration wait +
+// scroll) for non-DDC configs. Returns { vehicles, nextUrl, totalCount, cardCount,
+// source }. MUST stay self-contained — serialized by executeScript (no outside refs).
+async function extractInventoryPage(a) {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const VIN_RE = /\b([A-HJ-NPR-Z0-9]{17})\b/;
+  const VIN_FULL = /^[A-HJ-NPR-Z0-9]{17}$/;
+  const YEAR_RE = /\b(19|20)\d{2}\b/;
+  const q  = (el, sel) => { try { return sel ? el.querySelector(sel) : null; } catch (_) { return null; } };
+  const qa = (el, sel) => { try { return sel ? Array.from(el.querySelectorAll(sel)) : []; } catch (_) { return []; } };
+  const txt = (el) => (el ? (el.innerText || el.textContent || "").trim() : "");
+  const parseMoney = (s) => {
+    if (s == null) return null;
+    const str = String(s);
+    const neg = /-\s*\$|\(\s*\$|^\s*-/.test(str);
+    const m = str.replace(/,/g, "").match(/\d+(\.\d+)?/);
+    if (!m) return null;
+    const n = Math.round(parseFloat(m[0]));
+    return neg ? -n : n;
+  };
+
+  // Pagination hints — work from the server HTML (hydration-independent).
+  const getNextUrl = () => {
+    if (!(a.pagination && a.pagination.next_selector)) return null;
+    const nx = q(document, a.pagination.next_selector);
+    const h = nx ? (nx.getAttribute("href") || "") : "";
+    if (!h || h === "#" || h.toLowerCase().startsWith("javascript")) return null;
+    try { const abs = new URL(h, window.location.href).href; return abs !== window.location.href ? abs : null; } catch (_) { return null; }
+  };
+  const getTotalCount = () => {
+    if (a.pagination && a.pagination.total_count_selector) {
+      const tStr = txt(q(document, a.pagination.total_count_selector));
+      const nums = (tStr.match(/\d[\d,]*/g) || []).map(s => parseInt(s.replace(/,/g, ""), 10));
+      if (nums.length) return Math.max(...nums);
+    }
+    try { const m = document.documentElement.innerHTML.match(/"totalCount"\s*:\s*(\d+)/); if (m) return parseInt(m[1], 10); } catch (_) {}
+    return null;
+  };
+
+  // ── PRIMARY: DDC JSON data island (parsed from the page HTML text) ────────────
+  function parseDdcVehicles() {
+    let html; try { html = document.documentElement.innerHTML; } catch (_) { return []; }
+    const balanced = (s, start) => {
+      let depth = 0, instr = false, esc = false;
+      for (let j = start; j < s.length; j++) {
+        const c = s[j];
+        if (instr) { if (esc) esc = false; else if (c === "\\") esc = true; else if (c === '"') instr = false; }
+        else { if (c === '"') instr = true; else if (c === "{") depth++; else if (c === "}") { depth--; if (depth === 0) return s.slice(start, j + 1); } }
+      }
+      return null;
+    };
+    const byVin = {}; const seen = new Set();
+    const walk = (o, d) => {
+      if (!o || d > 9) return;
+      if (Array.isArray(o)) {
+        if (o.length && o[0] && typeof o[0] === "object" && typeof o[0].vin === "string" && VIN_FULL.test(o[0].vin)) {
+          for (const v of o) if (v && typeof v.vin === "string" && VIN_FULL.test(v.vin)) byVin[v.vin] = v;
+          return;
+        }
+        for (const v of o) walk(v, d + 1);
+      } else if (typeof o === "object") {
+        if (seen.has(o)) return; seen.add(o);
+        for (const k in o) { try { walk(o[k], d + 1); } catch (_) {} }
+      }
+    };
+    const re = /DDC\.WS\.state(?:\[['"][^'"]+['"]\])+\s*=\s*/g;
+    let m, guard = 0;
+    while ((m = re.exec(html)) && guard < 400) {
+      guard++;
+      const b = html.indexOf("{", m.index + m[0].length);
+      if (b < 0) continue;
+      if (html.slice(m.index + m[0].length, b).trim()) continue;   // skip `= DDC.WS.state[...] || {}`
+      const blk = balanced(html, b);
+      if (!blk) continue;
+      let obj; try { obj = JSON.parse(blk); } catch (_) { continue; }
+      walk(obj, 0);
+    }
+    return Object.keys(byVin).map(k => byVin[k]);
+  }
+  const stripTags = (s) => String(s || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const attrVal = (v, name) => {
+    for (const L of [v.highlightedAttributes, v.attributes]) {
+      if (Array.isArray(L)) { const x = L.find(y => y && y.name === name); if (x && x.value != null) return x.value; }
+    }
+    return null;
+  };
+
+  const ddc = parseDdcVehicles();
+  if (ddc.length) {
+    const mapped = ddc.map(v => {
+      const dprice = (v.pricing && Array.isArray(v.pricing.dprice)) ? v.pricing.dprice : [];
+      const price_lines = dprice.map(d => {
+        const label = stripTags(d.label).slice(0, 120);
+        let amount = parseMoney(d.value);
+        if (amount != null && (d.isDiscount === true || d.type === "-")) amount = -Math.abs(amount);
+        return (label && amount != null) ? { label, amount } : null;
+      }).filter(Boolean);
+      const finalLine = dprice.find(d => d.isFinalPrice === true);
+      const price = finalLine ? finalLine.value : ((v.pricing && v.pricing.retailPrice) || null);
+      let carfax_url = null;
+      for (const c of (v.callout || [])) { const h = c && c.href; if (h && /carfax\.com\/vehiclehistory\//i.test(h)) { carfax_url = h; break; } }
+      let listing_url = null;
+      try { if (v.link) listing_url = new URL(v.link, window.location.href).href; } catch (_) {}
+      const photos = [];
+      for (const img of (v.images || [])) { const u = img && (img.uri || img.src); if (u && /^https?:/.test(u)) { const clean = u.replace(/\?.*$/, ""); if (photos.indexOf(clean) === -1) photos.push(clean); } if (photos.length >= 8) break; }
+      return {
+        vin: v.vin,
+        stock_number: v.stockNumber || null,
+        year: (typeof v.year === "number") ? v.year : (parseInt(v.year, 10) || null),
+        make: v.make || null, model: v.model || null, trim: v.trim || null,
+        price: price || null,
+        mileage: attrVal(v, "odometer"),
+        exterior_color: attrVal(v, "exteriorColor"),
+        interior_color: attrVal(v, "interiorColor"),
+        price_lines, carfax_url, listing_url, photo_urls: photos,
+      };
+    });
+    return { vehicles: mapped, nextUrl: getNextUrl(), totalCount: getTotalCount(), cardCount: mapped.length, source: "ddc_json" };
+  }
+
+  // ── FALLBACK: DOM card scraping (non-DDC configs / no data island) ────────────
+  const linkSel = a.linkSelector || "a[href]";
+  const cardSel = a.cardSelector || "li.vehicle-card";
+  const hasLink = (c) => {
+    const link = q(c, linkSel) || q(c, "a[href]");
+    const href = link ? (link.getAttribute("href") || link.getAttribute("data-href") || "") : "";
+    return href && href !== "#" && !href.toLowerCase().startsWith("javascript");
+  };
+
+  // Wait for React hydration: dealer.com (DDC) serves skeleton <li.vehicle-card>
+  // placeholders that have NO VDP link until the page's JS renders the real cards.
+  // Real cards carry a VDP <a href>; poll until their count appears and plateaus.
+  let realCards = qa(document, cardSel).filter(hasLink);
+  const hydrateDeadline = Date.now() + 15000;
+  let hLast = -1, hStable = 0;
+  while (Date.now() < hydrateDeadline) {
+    realCards = qa(document, cardSel).filter(hasLink);
+    if (realCards.length && realCards.length === hLast) { if (++hStable >= 3) break; }
+    else { hStable = 0; hLast = realCards.length; }
+    await sleep(500);
+  }
+
+  // Trigger lazy VIN/description, then wait until VINs populate or plateau.
+  const prev = window.scrollY;
+  for (const c of realCards) { try { c.scrollIntoView({ block: "center" }); } catch (_) {} await sleep(55); }
+  const vinOf = (card) => {
+    if (a.vinSelector) {
+      const el = q(card, a.vinSelector);
+      if (el) { const m = (txt(el).toUpperCase()).match(VIN_RE); if (m) return m[1]; }
+    }
+    const dv = (card.getAttribute("data-vin") || "").toUpperCase().match(VIN_RE); if (dv) return dv[1];
+    const t = (card.innerText || "").toUpperCase().match(VIN_RE); if (t) return t[1];
+    return null;
+  };
+  const deadline = Date.now() + 12000; let last = -1, stable = 0;
+  while (Date.now() < deadline && realCards.length) {
+    const withVin = realCards.filter(c => vinOf(c)).length;
+    if (withVin >= realCards.length) break;
+    if (withVin === last) { if (++stable >= 3) break; } else { stable = 0; last = withVin; }
+    await sleep(400);
+  }
+  try { window.scrollTo(0, prev); } catch (_) {}
+
+  const makes = (a.makes || []).map(x => String(x).toLowerCase());
+  const parseYmm = (title) => {
+    const year = (title.match(YEAR_RE) || [])[0] || null;
+    const low = title.toLowerCase();
+    let make = null;
+    for (const mk of makes) { if (low.includes(mk)) { make = mk; break; } }
+    let model = null, trim = null;
+    if (make) {
+      const idx = low.indexOf(make);
+      const rest = title.slice(idx + make.length).trim().replace(/\s+/g, " ");
+      const parts = rest.split(" ").filter(Boolean);
+      if (parts.length) model = parts.slice(0, 1).join(" ");
+      if (parts.length > 1) trim = parts.slice(1, 4).join(" ");
+    }
+    const norm = make ? (make === "chevy" ? "Chevrolet" : make === "vw" ? "Volkswagen"
+      : make.replace(/\b\w/g, c => c.toUpperCase())) : null;
+    return { year: year ? parseInt(year, 10) : null, make: norm, model: model || null, trim: trim || null };
+  };
+
+  const vehicles = realCards.map(card => {
+    const link = q(card, linkSel) || q(card, "a[href]");
+    const href = link ? (link.getAttribute("href") || link.getAttribute("data-href") || link.getAttribute("data-url") || "") : "";
+    let listing_url = null;
+    try { listing_url = href ? new URL(href, window.location.href).href : null; } catch (_) { listing_url = null; }
+    if (listing_url && (listing_url === window.location.href || listing_url === window.location.origin)) listing_url = null;
+
+    const title = txt(q(card, a.titleSelector));
+    const ymm = parseYmm(title);
+
+    // Price lines — walk the pricing container's dt/dd pairs (skip dividers).
+    const price_lines = [];
+    if (a.priceLines && a.priceLines.container) {
+      const cont = q(card, a.priceLines.container);
+      if (cont) {
+        let lastDt = null;
+        for (const el of Array.from(cont.children)) {
+          const tag = el.tagName;
+          if (tag === "DT") { lastDt = el; continue; }
+          if (tag === "DD") {
+            if (a.priceLines.skip_selector) { try { if (el.matches(a.priceLines.skip_selector)) { continue; } } catch (_) {} }
+            if (!lastDt) continue;
+            const label = (a.priceLines.label_selector ? txt(q(lastDt, a.priceLines.label_selector)) : "") || txt(lastDt);
+            const valEl = a.priceLines.value_selector ? q(el, a.priceLines.value_selector) : el;
+            const amount = parseMoney(valEl ? txt(valEl) : txt(el));
+            if (label && amount != null) price_lines.push({ label: label.slice(0, 120), amount });
+            lastDt = null;
+          }
+        }
+      }
+    }
+
+    // Advertised price text (combined final selector).
+    let price = a.priceSelector ? txt(q(card, a.priceSelector)) : null;
+    if (price) { const m = price.match(/\$[\d,]+/); price = m ? m[0] : price; }
+
+    // Mileage (only the element mentioning miles).
+    let mileage = null;
+    const mEls = qa(card, a.mileageSelector);
+    for (const el of mEls) { if (/miles|mi\b/i.test(el.innerText || "")) { mileage = txt(el); break; } }
+
+    // Carfax link straight off the card (never generated — opaque per-car token).
+    let carfax_url = null;
+    const cf = q(card, a.carfaxSelector);
+    if (cf) { const h = cf.getAttribute("href") || ""; if (/carfax\.com\/vehiclehistory\//i.test(h)) carfax_url = h; }
+
+    // Photos (strip query string for full resolution).
+    const photos = [...new Set(
+      qa(card, a.photoSelector)
+        .map(img => (img.getAttribute("data-src") || img.src || "").replace(/\?.*$/, ""))
+        .filter(s => s && s.startsWith("http"))
+    )].slice(0, 8);
+
+    return {
+      vin: vinOf(card),
+      stock_number: null,
+      year: ymm.year, make: ymm.make, model: ymm.model, trim: ymm.trim,
+      price: price || null,
+      mileage: mileage || null,
+      price_lines,
+      carfax_url,
+      listing_url,
+      photo_urls: photos,
+    };
+  }).filter(v => v.vin || v.listing_url);   // drop empty widgets
+
+  return { vehicles, nextUrl: getNextUrl(), totalCount: getTotalCount(), cardCount: realCards.length, source: "dom" };
 }

@@ -342,7 +342,13 @@ async function dlrOpenCar(id) {
 
   if (capturing) {
     const updated = await dlrCaptureSpecs(car);
-    if (updated) car = updated;
+    if (updated) {
+      // PUT /specs returns the raw inventory row, which lacks the GET-only
+      // window_sticker_url overlay (filled from the dealership template) — carry it
+      // over so the sticker button doesn't disappear after the first-open capture.
+      if (updated.window_sticker_url == null) updated.window_sticker_url = car.window_sticker_url;
+      car = updated;
+    }
     dlrRenderDetail(car, { capturing: false });
   }
 
@@ -411,11 +417,16 @@ function dlrRenderDetail(car, opts) {
   const links = [];
   if (car.listing_url) links.push(`<a class="dlr-link" data-act="listing_link_clicked" href="${dlrEsc(car.listing_url)}" target="_blank">View listing ↗</a>`);
   if (car.carfax_url) links.push(`<a class="dlr-link" data-act="carfax_clicked" href="${dlrEsc(car.carfax_url)}" target="_blank">Carfax ↗</a>`);
-  let stickerUrl = null;
-  try {
-    const sj = typeof car.specs_json === "string" ? JSON.parse(car.specs_json) : car.specs_json;
-    if (sj && sj.window_sticker_url) stickerUrl = sj.window_sticker_url;
-  } catch (e) {}
+  // Prefer the dealership window-sticker template URL (backend fills car.window_sticker_url
+  // from dealerships.window_sticker_url_template when it applies to this car). Fall back to
+  // a sticker URL the rep captured from the VDP (specs_json.window_sticker_url).
+  let stickerUrl = car.window_sticker_url || null;
+  if (!stickerUrl) {
+    try {
+      const sj = typeof car.specs_json === "string" ? JSON.parse(car.specs_json) : car.specs_json;
+      if (sj && sj.window_sticker_url) stickerUrl = sj.window_sticker_url;
+    } catch (e) {}
+  }
   if (stickerUrl) links.push(`<a class="dlr-link" data-act="sticker_clicked" href="${dlrEsc(stickerUrl)}" target="_blank">Window sticker ↗</a>`);
   const linksHtml = links.length ? `<div class="dlr-links">${links.join("")}</div>` : "";
 
